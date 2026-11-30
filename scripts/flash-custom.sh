@@ -3,7 +3,7 @@ set -eu
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 flasher="$repo_dir/firmware/tools/flash_atk.py"
-package="$repo_dir/firmware/build/temp-test/t90b.atk"
+package="$repo_dir/firmware/build/heater-presets/t90b.atk"
 
 case "${1:-}" in
     --help|-h)
@@ -22,6 +22,7 @@ if [ "$#" -ne 0 ]; then
 ' "$0" >&2
     exit 2
 fi
+make -C "$repo_dir/firmware" heater-presets
 if [ ! -s "$package" ]; then
     printf 'Firmware mancante: %s
 ' "$package" >&2

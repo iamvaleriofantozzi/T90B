@@ -99,7 +99,7 @@
     <header>
       <div>
         <h1>T90B Open — UI/UX Theme Lab</h1>
-        <div class="sub">Simulatore 1:1 (160×40 px · RGB565 reale · GC9D01)</div>
+        <div class="sub">Anteprima firmware custom a preset (160×40 px · RGB565 · GC9D01)</div>
       </div>
       <div class="row">
         <button id="mode-dock" class="active">Theme A · Watch Dock</button>
@@ -112,7 +112,6 @@
         <span style="color:var(--muted)">Schermata:</span>
         <button data-screen="standby">Standby</button>
         <button data-screen="heat">Heating</button>
-        <button data-screen="setpoint">Setpoint</button>
         <button data-screen="sleep">Sleep</button>
         <button data-screen="fault">Fault</button>
         <button data-screen="menu" class="active">Menu</button>
@@ -121,6 +120,7 @@
         <label class="row" style="cursor:pointer;color:var(--muted)">
           <input id="grid-toggle" type="checkbox" checked /> Griglia 160×40
         </label>
+        <button id="act-motion">Simula movimento</button>
         <span id="state-badge" class="badge">DOCK · THERMAL</span>
       </div>
     </div>
@@ -143,6 +143,7 @@
         <button id="act-a-long">A Lungo (Indietro)</button>
         <button id="act-ab">A+B (Work ↔ Menu)</button>
       </div>
+      <span style="color:var(--muted)">L’anteprima mostra le impostazioni audio. Il pulsante movimento simula un evento già filtrato dal firmware.</span>
       <span style="color:var(--muted)">Tastiera: <kbd>←/A</kbd> <kbd>→/B</kbd> (tieni premuto = lungo) · <kbd>M</kbd> Menu</span>
     </div>
   </div>
@@ -178,7 +179,6 @@
       {
         id: 'thermal', name: 'Thermal', color: '#FF9F0A', dim: '#3B2808', icon: 'flame',
         items: [
-          { id: 'preset', label: 'Presets',     type: 'cycle', options: ['100-400', '200-450'], idx: 0 },
           { id: 'step',   label: 'Temp Step',   type: 'num',   val: 5, min: 1, max: 25, step: 1, unit: '°' },
           { id: 'unit',   label: 'Temp Unit',   type: 'cycle', options: ['C', 'F'], idx: 0 },
           { id: 'calib',  label: 'Calib',       type: 'num',   val: 0, min: -30, max: 30, step: 1, unit: '°', signed: true }
@@ -188,16 +188,16 @@
         id: 'sleep', name: 'Sleep', color: '#7D7AFF', dim: '#212042', icon: 'moon',
         items: [
           { id: 'poheat', label: 'Wake Heat',   type: 'toggle', val: false },
-          { id: 'stemp',  label: 'Sleep Temp',  type: 'num',    val: 150, min: 80, max: 300, step: 10, unit: '°' },
+          { id: 'stemp',  label: 'Sleep Temp',  type: 'info',   badge: 'Off' },
           { id: 'stime',  label: 'Sleep Time',  type: 'num',    val: 180, min: 0, max: 600, step: 30, unit: 's', fmtTime: true },
-          { id: 'stdby',  label: 'Auto Off',    type: 'num',    val: 300, min: 0, max: 900, step: 60, unit: 's', fmtTime: true }
+          { id: 'stdby',  label: 'Auto Off',    type: 'num',    val: 180, min: 0, max: 900, step: 60, unit: 's', fmtTime: true }
         ]
       },
       {
         id: 'power', name: 'Power', color: '#30D158', dim: '#0F331B', icon: 'bolt',
         items: [
-          { id: 'pinfo',  label: '20.1V · 2.4R', type: 'info',  badge: '65W' },
-          { id: 'wvol',   label: 'Work Vol',     type: 'cycle', options: ['Auto', '20V', '12V', '9V'], idx: 0 },
+          { id: 'pinfo',  label: 'Vin Info', type: 'info', badge: '20.1V' },
+          { id: 'wvol',   label: 'Work Vol',     type: 'info', badge: 'Auto' },
           { id: 'ptrim',  label: 'Power Trim',   type: 'num',   val: 0, min: -20, max: 20, step: 1, unit: '%', signed: true }
         ]
       },
@@ -205,13 +205,19 @@
         id: 'system', name: 'System', color: '#0A84FF', dim: '#0C2847', icon: 'gear',
         items: [
           { id: 'theme',  label: 'Menu Theme',  type: 'cycle', options: ['Dock', 'Stack'], idx: 0 },
-          { id: 'flip',   label: 'Rotate 180',  type: 'toggle', val: false },
-          { id: 'lang',   label: 'Language',    type: 'cycle', options: ['EN', 'IT'], idx: 0 },
+          { id: 'flip',   label: 'Rotate 180',  type: 'cycle', options: ['OFF', 'ON', 'Auto'], idx: 2 },
           { id: 'reset',  label: 'Restore',     type: 'action', badge: 'Hold B' },
-          { id: 'about',  label: 'T90B Open',   type: 'info',   badge: 'v2.0' }
+          { id: 'about',  label: 'T90B Open',   type: 'info',   badge: 'v2.0' },
+          { id: 'audio', label: 'Audio All',  type: 'toggle', val: true },
+          { id: 'boot',  label: 'Boot Sound', type: 'toggle', val: true },
+          { id: 'temp',  label: 'Temp Sound', type: 'toggle', val: true },
+          { id: 'keys',  label: 'Key Sound',  type: 'toggle', val: true },
+          { id: 'snd',   label: 'Sleep Snd',  type: 'toggle', val: true }
         ]
       }
     ];
+
+    const defaultSettings = CATEGORIES.flatMap(category => category.items.map(item => ({ ...item })));
 
     function flatItems() {
       const out = [];
@@ -222,10 +228,11 @@
     const FAULTS = ['NO TIP', 'ADC OPEN', 'NTC ERR', 'VOL LOW', 'HEAT ERR'];
     const ui = {
       concept: 'dock',
-      view: 'dock', // 'standby' | 'heat' | 'setpoint' | 'sleep' | 'fault' | 'dock' | 'list' | 'edit'
+      view: 'dock', // 'standby' | 'heat' | 'sleep' | 'fault' | 'dock' | 'list' | 'edit'
       catIdx: 0, itemIdx: 0, stackIdx: 0,
       faultIdx: 1,
-      setpoint: 350, liveTemp: 348, duty: 42, vin: '20.1V',
+      setpoint: 100, liveTemp: 98, duty: 42, vin: '20.1V',
+      activityAt: performance.now(), sleepAt: 0,
       backupVal: 0, flashToast: '', toastTimer: 0,
       pressDir: 0, holdPct: 0, holdBtn: null
     };
@@ -262,10 +269,9 @@
 
     function onShortA() {
       spRubber.snap(-1.5); spRubber.set(0);
-      if (ui.view === 'standby') { ui.view = 'heat'; }
+      if (ui.view === 'standby') { ui.activityAt = performance.now(); ui.view = 'heat'; }
       else if (ui.view === 'heat') { ui.view = 'standby'; }
-      else if (ui.view === 'setpoint') { ui.setpoint = Math.max(100, ui.setpoint - 5); }
-      else if (ui.view === 'sleep') { ui.view = 'heat'; }
+      else if (ui.view === 'sleep') { ui.view = 'standby'; }
       else if (ui.view === 'fault') { ui.faultIdx = (ui.faultIdx + FAULTS.length - 1) % FAULTS.length; }
       else if (ui.concept === 'dock') {
         if (ui.view === 'dock') { ui.catIdx = (ui.catIdx + CATEGORIES.length - 1) % CATEGORIES.length; spDockFocus.set(ui.catIdx); }
@@ -280,14 +286,14 @@
     }
 
     function onShortB() {
+      ui.activityAt = performance.now();
       spRubber.snap(1.5); spRubber.set(0);
       if (ui.view === 'standby') {
         const presets = [100, 200, 300, 350, 400];
         const i = presets.indexOf(ui.setpoint);
         ui.setpoint = presets[(i + 1) % presets.length];
-      } else if (ui.view === 'heat') { ui.view = 'setpoint'; }
-      else if (ui.view === 'setpoint') { ui.setpoint = Math.min(450, ui.setpoint + 5); }
-      else if (ui.view === 'sleep') { ui.view = 'heat'; }
+      } else if (ui.view === 'heat') { /* B has no heat action on presets. */ }
+      else if (ui.view === 'sleep') { ui.view = 'standby'; }
       else if (ui.view === 'fault') { ui.faultIdx = (ui.faultIdx + 1) % FAULTS.length; }
       else if (ui.concept === 'dock') {
         if (ui.view === 'dock') { ui.catIdx = (ui.catIdx + 1) % CATEGORIES.length; spDockFocus.set(ui.catIdx); }
@@ -302,9 +308,10 @@
     }
 
     function onLongB() {
-      if (ui.view === 'standby' || ui.view === 'heat' || ui.view === 'setpoint') {
-        ui.view = ui.concept === 'dock' ? 'dock' : 'list';
-      } else if (ui.concept === 'dock' && ui.view === 'dock') {
+      ui.activityAt = performance.now();
+      if (ui.view === 'sleep') ui.view = 'standby';
+      else if (ui.view === 'standby' || ui.view === 'heat' || ui.view === 'fault') return;
+      else if (ui.concept === 'dock' && ui.view === 'dock') {
         ui.itemIdx = 0; spListScroll.snap(0); ui.view = 'list';
       } else {
         const it = getActiveItem();
@@ -326,7 +333,15 @@
             showToast(it.options[it.idx]);
           }
         } else if (it.type === 'num') { ui.backupVal = it.val; ui.view = 'edit'; spEditMix.set(1); }
-        else if (it.type === 'action') { showToast('Restored'); }
+        else if (it.type === 'action') {
+          flatItems().forEach((item, index) => Object.assign(item.ref, defaultSettings[index]));
+          ui.concept = 'dock';
+          ui.catIdx = 3;
+          ui.itemIdx = 2;
+          ui.view = 'dock';
+          spDockFocus.snap(3);
+          showToast('Restored');
+        }
       }
       syncButtons();
     }
@@ -335,14 +350,18 @@
       if (ui.view === 'edit') { getActiveItem().val = ui.backupVal; ui.view = 'list'; spEditMix.set(0); showToast('Cancel'); }
       else if (ui.concept === 'dock' && ui.view === 'list') ui.view = 'dock';
       else if (ui.view === 'dock' || ui.view === 'list') ui.view = 'standby';
-      else if (ui.view === 'setpoint') ui.view = 'heat';
+      else if (ui.view === 'heat' || ui.view === 'sleep') ui.view = 'standby';
       syncButtons();
     }
 
     function onChordAB() {
       if (ui.view === 'dock' || ui.view === 'list' || ui.view === 'edit') {
         spEditMix.snap(0); ui.view = 'standby';
-      } else {
+      } else if (ui.view === 'sleep') {
+        ui.view = 'standby';
+      } else if (ui.view === 'standby' || ui.view === 'heat') {
+        ui.catIdx = ui.itemIdx = ui.stackIdx = 0;
+        spListScroll.snap(0);
         ui.view = ui.concept === 'dock' ? 'dock' : 'list';
       }
       syncButtons();
@@ -388,6 +407,12 @@
       }
     }
 
+    function drawTipMeter(x) {
+      ctx.font = '700 7px -apple-system, sans-serif';
+      ctx.fillStyle = '#EBEBF5';
+      ['8.4V', '1.20A', '10.1W'].forEach((value, i) => ctx.fillText(value, x, 12 + i * 11));
+    }
+
     function renderStandbyOrHeat(isHeat) {
       if (ui.concept === 'dock') {
         // Theme A: Apple Watch Minimal (3 clean non-overlapping zones: [2..42] [46..112] [116..158])
@@ -415,11 +440,12 @@
         // Right Pill (x=115..158)
         roundRect(115, 3, 43, 34, 6); ctx.fillStyle = '#161618'; ctx.fill();
         ctx.fillStyle = isHeat ? '#FF9F0A' : '#30D158'; ctx.font = '600 7.5px -apple-system, sans-serif';
-        ctx.fillText(isHeat ? 'HEAT' : 'READY', 119, 13);
+        if (isHeat) { drawTipMeter(118); return; }
+        ctx.fillText('READY', 119, 13);
         ctx.fillStyle = '#EBEBF5';
-        ctx.fillText(isHeat ? `PWM ${ui.duty}%` : ui.vin, 119, 24);
+        ctx.fillText(ui.vin, 119, 24);
         ctx.fillStyle = '#636366'; ctx.font = '500 6.5px -apple-system, sans-serif';
-        ctx.fillText(isHeat ? 'A:STOP' : 'A:START', 119, 33);
+        ctx.fillText('A:ON', 119, 33);
       } else {
         // Theme B: Pro Telemetry (crisp instrument grid, zero overlap)
         roundRect(2, 2, 156, 36, 6); ctx.fillStyle = '#111113'; ctx.fill();
@@ -428,46 +454,31 @@
         // Top-left status badge
         roundRect(6, 5, 34, 10, 3); ctx.fillStyle = isHeat ? '#3B2808' : '#0C2847'; ctx.fill();
         ctx.fillStyle = isHeat ? '#FF9F0A' : '#0A84FF'; ctx.font = '700 7px -apple-system, sans-serif';
-        ctx.fillText(isHeat ? 'PID ON' : 'STBY', 10, 12.5);
+        ctx.fillText(isHeat ? 'PID' : 'STBY', 10, 12.5);
 
         // Live temp bottom-left
         ctx.fillStyle = '#FFFFFF'; ctx.font = '700 18px -apple-system, sans-serif';
-        ctx.fillText(isHeat ? `${ui.liveTemp}.0` : '28.0', 6, 31);
+        ctx.fillText(isHeat ? `${ui.liveTemp}` : '28', 6, 31);
 
         // Right 2x2 telemetry cells (x=76..154)
         ctx.fillStyle = '#8E8E93'; ctx.font = '500 7px -apple-system, sans-serif';
-        ctx.fillText('SET', 78, 12); ctx.fillText('VIN', 118, 12);
-        ctx.fillText('PWM', 78, 24); ctx.fillText('MENU', 118, 24);
+        ctx.fillText('SET', 78, 12);
+        ctx.fillStyle = '#FF9F0A';
+        ctx.fillText(String(ui.setpoint), 98, 12);
+        if (isHeat) { drawTipMeter(120); return; }
+        ctx.fillStyle = '#8E8E93';
+        ctx.fillText('PWM', 78, 24);
         ctx.fillStyle = '#FF9F0A'; ctx.font = '700 8px -apple-system, sans-serif';
-        ctx.fillText(`${ui.setpoint}°`, 96, 12);
         ctx.fillStyle = '#30D158';
-        ctx.fillText(ui.vin, 134, 12);
+        ctx.fillText(ui.vin, 124, 12);
         ctx.fillStyle = '#EBEBF5';
-        ctx.fillText(`${isHeat ? ui.duty : 0}%`, 98, 24);
+        ctx.fillText('0', 98, 24);
         ctx.fillStyle = '#636366';
-        ctx.fillText('A+B', 140, 24);
+        ctx.fillText('A+B', 124, 24);
 
         // Bottom full-width PWM bar
         roundRect(78, 29, 75, 4, 2); ctx.fillStyle = '#242426'; ctx.fill();
-        if (isHeat) {
-          roundRect(78, 29, Math.round(75 * ui.duty / 100), 4, 2); ctx.fillStyle = '#30D158'; ctx.fill();
-        }
       }
-    }
-
-    function renderSetpoint() {
-      roundRect(2, 2, 156, 36, 7); ctx.fillStyle = '#1C1C1E'; ctx.fill();
-      ctx.strokeStyle = '#FF9F0A'; ctx.lineWidth = 1.1; ctx.stroke();
-      ctx.fillStyle = '#FF9F0A'; ctx.font = '700 8px -apple-system, sans-serif';
-      ctx.fillText('SETPOINT', 8, 13);
-      ctx.fillStyle = '#8E8E93'; ctx.font = '600 9px -apple-system, sans-serif';
-      ctx.fillText('‹ A', 8, 27);
-      ctx.fillText('B ›', 138, 27);
-      ctx.fillStyle = '#FFFFFF'; ctx.font = '700 22px -apple-system, sans-serif';
-      ctx.fillText(`${ui.setpoint}°C`, 52, 26);
-      const pct = (ui.setpoint - 100) / 350;
-      roundRect(8, 32, 144, 3, 1.5); ctx.fillStyle = '#2C2C2E'; ctx.fill();
-      roundRect(8, 32, Math.round(144 * pct), 3, 1.5); ctx.fillStyle = '#FF9F0A'; ctx.fill();
     }
 
     function renderSleep() {
@@ -475,8 +486,8 @@
       drawIcon('moon', 15, 20, '#7D7AFF');
       ctx.fillStyle = '#7D7AFF'; ctx.font = '600 8px -apple-system, sans-serif';
       ctx.fillText('ZZZ', 24, 23);
-      ctx.fillStyle = '#8E8E93'; ctx.font = '700 22px -apple-system, sans-serif';
-      ctx.fillText('150°C', 56, 27);
+      ctx.fillStyle = '#8E8E93'; ctx.font = '700 8px -apple-system, sans-serif';
+      ctx.fillText('HEATER OFF', 56, 24);
     }
 
     function renderFault() {
@@ -641,10 +652,16 @@
     document.getElementById('act-b-long').onclick = onLongB;
     document.getElementById('act-a-long').onclick = onLongA;
     document.getElementById('act-ab').onclick = onChordAB;
+    document.getElementById('act-motion').onclick = () => {
+      ui.activityAt = performance.now();
+      if (ui.view === 'sleep') ui.view = 'standby';
+      syncButtons();
+    };
     document.getElementById('mode-dock').onclick = () => { ui.concept = 'dock'; if (ui.view === 'list') ui.view = 'dock'; syncButtons(); };
     document.getElementById('mode-stack').onclick = () => { ui.concept = 'stack'; if (ui.view === 'dock') ui.view = 'list'; syncButtons(); };
     document.querySelectorAll('[data-screen]').forEach(b => b.onclick = () => {
       const s = b.dataset.screen;
+      ui.activityAt = ui.sleepAt = performance.now();
       ui.view = s === 'menu' ? (ui.concept === 'dock' ? 'dock' : 'list') : s;
       spEditMix.snap(0);
       syncButtons();
@@ -667,6 +684,16 @@
         ui.holdPct = Math.min(1, (now - holdStart) / HOLD_MS);
         if (ui.holdPct >= 1) { holdFired = true; ui.holdPct = 0; spPressScale.set(0); if (activeBtn === 'B') onLongB(); else onLongA(); }
       }
+      const sleepTimeout = CATEGORIES[1].items[2].val * 1000;
+      const standbyTimeout = CATEGORIES[1].items[3].val * 1000;
+      if (ui.view === 'heat' && sleepTimeout && now - ui.activityAt >= sleepTimeout) {
+        ui.view = 'sleep';
+        ui.sleepAt = now;
+        syncButtons();
+      } else if (ui.view === 'sleep' && standbyTimeout && now - ui.sleepAt >= standbyTimeout) {
+        ui.view = 'standby';
+        syncButtons();
+      }
       spDockFocus.step(dt); spListScroll.step(dt); spEditMix.step(dt); spPressScale.step(dt); spRubber.step(dt);
       catPillW.forEach(s => s.step(dt));
       if (ui.toastTimer > 0) ui.toastTimer = Math.max(0, ui.toastTimer - dt);
@@ -674,7 +701,6 @@
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
       if (ui.view === 'standby') renderStandbyOrHeat(false);
       else if (ui.view === 'heat') renderStandbyOrHeat(true);
-      else if (ui.view === 'setpoint') renderSetpoint();
       else if (ui.view === 'sleep') renderSleep();
       else if (ui.view === 'fault') renderFault();
       else if (ui.concept === 'dock' && ui.view === 'dock') renderDock();
@@ -689,6 +715,7 @@
         ctx.fillText(ui.flashToast, 80 - tw / 2, 23); ctx.restore();
       }
       blit();
+      document.getElementById('lcd').style.transform = CATEGORIES[3].items[1].idx === 1 ? 'rotate(180deg)' : '';
       requestAnimationFrame(frame);
     }
     requestAnimationFrame(frame);

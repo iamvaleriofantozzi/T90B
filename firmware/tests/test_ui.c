@@ -66,10 +66,35 @@ static void test_menu_and_settings_persistence(void) {
     ui_step(&s, 1700U, BTN_NONE, BTN_LONG);
     assert(s.prefs.theme == UI_THEME_STACK);
 
+    /* Rotate 180 defaults to Auto and cycles Auto -> OFF -> ON -> Auto. */
+    ui_step(&s, 1750U, BTN_NONE, BTN_SHORT);
+    assert(s.menu_index == 11U);
+    assert(s.prefs.rotate_180 == 2U);
+    char rot_buf[16];
+    ui_format_item_value(&s, 11U, rot_buf, sizeof(rot_buf));
+    assert(strcmp(rot_buf, "Auto") == 0);
+    ui_step(&s, 1760U, BTN_NONE, BTN_LONG);
+    assert(s.prefs.rotate_180 == 0U);
+    ui_step(&s, 1770U, BTN_NONE, BTN_LONG);
+    assert(s.prefs.rotate_180 == 1U);
+    ui_step(&s, 1780U, BTN_NONE, BTN_LONG);
+    assert(s.prefs.rotate_180 == 2U);
+
     /* Navigate to Temp Step (item 0), edit and cancel with A long */
-    ui_step(&s, 1750U, BTN_NONE, BTN_SHORT); /* 11 */
     ui_step(&s, 1800U, BTN_NONE, BTN_SHORT); /* 12 */
     ui_step(&s, 1850U, BTN_NONE, BTN_SHORT); /* 13 */
+    assert(s.prefs.audio_flags == AUDIO_ALL);
+    for (uint8_t item = 14U; item < UI_MENU_ITEM_COUNT; ++item) {
+        const uint8_t flag = (uint8_t)(1U << (item - 14U));
+        ui_step(&s, 1900U, BTN_NONE, BTN_SHORT);
+        assert(s.menu_index == item);
+        ui_step(&s, 1900U, BTN_NONE, BTN_LONG);
+        assert(s.prefs.audio_flags == (AUDIO_ALL ^ flag));
+        ui_format_item_value(&s, item, rot_buf, sizeof(rot_buf));
+        assert(strcmp(rot_buf, "OFF") == 0);
+        ui_step(&s, 1900U, BTN_NONE, BTN_LONG);
+        assert(s.prefs.audio_flags == AUDIO_ALL);
+    }
     ui_step(&s, 1900U, BTN_NONE, BTN_SHORT); /* 0: Temp Step */
     assert(s.menu_index == 0U);
     ui_step(&s, 1950U, BTN_NONE, BTN_LONG);
@@ -131,14 +156,14 @@ static void test_heater_safe_state(void) {
 
     assert(!heater_rearm(&h, FAULT_TIP_MISSING, true, 100U));
     assert(heater_rearm(&h, FAULT_NONE, true, 100U));
-    assert(heater_step(&h, true, 350, 250, FAULT_NONE, 150U) == 20U);
+    assert(heater_step(&h, true, 350, 250, FAULT_NONE, 150U) == EXPECTED_PWM(20U));
     assert(g_last_pwm == EXPECTED_PWM(20U));
-    assert(heater_step(&h, true, 350, 3450, FAULT_NONE, 160U) == 10U);
+    assert(heater_step(&h, true, 350, 3450, FAULT_NONE, 160U) == EXPECTED_PWM(10U));
     assert(g_last_pwm == EXPECTED_PWM(10U));
     assert(heater_step(&h, true, 350, 3500, FAULT_NONE, 170U) == 0U);
     assert(g_last_pwm == 0U);
     assert(heater_step(&h, true, 350, 3550, FAULT_NONE, 180U) == 0U);
-    assert(heater_step(&h, true, 350, 250, FAULT_NONE, 190U) == 20U);
+    assert(heater_step(&h, true, 350, 250, FAULT_NONE, 190U) == EXPECTED_PWM(20U));
     assert(g_last_pwm == EXPECTED_PWM(20U));
     assert(heater_step(&h, true, 350, 250, FAULT_SENSOR, 200U) == 0U);
     assert(h.tripped);
@@ -184,6 +209,7 @@ static void test_normal_heater_command(void) {
     assert(!h.armed && s.screen == UI_SCREEN_STANDBY);
     heater_ui_step(&h, &s, now++, BTN_SHORT, BTN_NONE);
     assert(h.armed && s.screen == UI_SCREEN_MAIN_HEAT && g_last_pwm == EXPECTED_PWM(20U));
+    assert(s.heater_duty_pct == g_last_pwm);
 
     now += 600U;
     heater_ui_step(&h, &s, now++, BTN_NONE, BTN_NONE);

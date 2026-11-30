@@ -8,7 +8,7 @@ An open-source, clean-room firmware reconstruction and reverse-engineering proje
 
 ## ⚠️ Safety First
 
-- **Default builds keep the heater DISABLED** (`T90B_HEATER_ENABLED=0`, forcing `TIM1_CCDAT1=0` and `TIM1_BKDT.MOE=0`).
+- **Default builds disable heater control** with `T90B_HEATER_ENABLED=0`. The buzzer diagnostic also forces the heater output to its off level.
 - Closed-loop thermal control and full-power soldering calibration are still a work in progress.
 - **Always keep a copy of your stock `t90.atk`** in the repo root so you can restore the official firmware anytime using `./scripts/flash-original.sh`.
 
@@ -22,7 +22,8 @@ An open-source, clean-room firmware reconstruction and reverse-engineering proje
   - **Display:** 40×160 RGB565 SPI LCD (`GC9106`/`GC9107` on `SPI1` — `PB3` SCK, `PB5` MOSI, `PA10` CS, `PD0` DC, `PA6` BL)
   - **Buttons:** `PA15` (Button A) & `PB4` (Button B), active-low
   - **ADC1 (Injected):** `Vin` voltage (`CH2`), Tip temperature (`CH4` / `CH3` depending on channel map), NTC cold-junction sensing
-  - **Heater PWM:** `PA7` (`TIM1_CH1`)
+  - **Heater PWM:** `PA0` (AF2, timer at `0x40000000`)
+  - **Buzzer:** `PA7` (AF5, `TIM1_CH1N`)
 
 ### 2. 🔓 Bootloader Unlock & Custom Flashing
 - Reverse-engineered the **USB HID bootloader** (`VID 0x19F5`, `PID 0x3245`, `ATK-T90`) and the `.atk` firmware container format (13-byte header + `0xFF`-XORed payload).
@@ -84,6 +85,14 @@ uv run --with unicorn==2.1.4 python3 firmware/sim/verify_differential.py
 # Inspect connected T90B over USB HID
 uv run --with hidapi python3 firmware/tools/flash_atk.py --info
 ```
+
+### Buzzer and orientation diagnostics
+
+The custom preset firmware has five audio switches in **Settings → System**. **Audio All** mutes all cues and preserves the individual choices. **Boot Sound**, **Temp Sound**, **Key Sound**, and **Sleep Snd** control the four cues independently. All switches default to on. The current custom firmware keeps settings in RAM and restores defaults on reset.
+
+The target cue plays once when the tip reaches the selected preset after starting from READY below that temperature. In the preset build, **Sleep Time** sets the inactivity timeout. Entering Sleep turns the heater off. Motion or a key wakes the device to READY, where a separate press of A starts heating. Motion must exceed a 240-count deadband on a filtered accelerometer axis for three consecutive samples. Sleep Time and Auto Off both default to 180 seconds. Auto Off moves the device from Sleep to READY.
+
+Run `make -C firmware buzzer-test` to build a separate heater-off firmware for the buzzer, melody playback and automatic display rotation. See the [diagnostic guide](docs/reconstruction/buzzer-test.md) for flashing and hardware test results.
 
 ### Flashing
 > 💡 Place your stock `t90.atk` in the repository root if you want to use `flash-original.sh` as a fallback.

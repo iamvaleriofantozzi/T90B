@@ -126,6 +126,9 @@ static uint16_t adc_samples[7], adc_injected_samples[7];
 #define PIN_LCD_DC     (1UL << 0)   /* PD0, LOW=cmd, HIGH=data */
 #define PIN_BTN_A      (1UL << 15)  /* PA15, active LOW */
 #define PIN_BTN_B      (1UL << 4)   /* PB4, active LOW */
+#define PIN_I2C_SCL    (1UL << 6)   /* PB6, bit-banged I2C SCL */
+#define PIN_I2C_SDA    (1UL << 7)   /* PB7, bit-banged I2C SDA */
+#define QMA6100P_ADDR  0x12U        /* 7-bit I2C address of onboard accelerometer */
 
 #define LCD_W 160U
 #define LCD_H 40U
@@ -133,6 +136,13 @@ static uint16_t adc_samples[7], adc_injected_samples[7];
 static volatile uint32_t g_tick_ms = 0U;
 static uint8_t g_hold_btn = 0U; /* 0=none, 1=A, 2=B */
 static uint8_t g_hold_pct = 0U; /* 0..100 */
+#if !T90B_MINIMAL_BOOT_TEST
+static bool accel_ready = false;
+static bool g_auto_rotate_180 = false;
+#if T90B_BUZZER_TEST
+static int16_t buzzer_test_xyz[3];
+#endif
+#endif
 
 #if T90B_HEATER_ENABLED
 static volatile uint32_t pwm_last_update_ms;
@@ -145,7 +155,20 @@ static volatile uint8_t pwm_request_pct;
 static uint8_t pwm_phase_ms;
 #endif
 
+#if T90B_HEAT_PRESETS
+static volatile uint32_t carrier_ticks;
+#endif
+
+#if !T90B_BUZZER_TEST
+static void audio_tick(void);
+static bool audio_pause_for_adc(void);
+static void audio_resume_after_adc(void);
+#endif
+
 void SysTick_Handler(void) {
+#if T90B_HEAT_PRESETS
+    if (HEAT_TIM_MODE == HEAT_PWM_MODE) ++carrier_ticks;
+#endif
     g_tick_ms++;
 #if T90B_HEATER_ENABLED
     bool timed_out = g_tick_ms - pwm_last_update_ms > T90B_SENSOR_TIMEOUT_MS;
@@ -163,6 +186,9 @@ void SysTick_Handler(void) {
             pwm_phase_ms = 0U;
         }
     }
+#endif
+#if !T90B_BUZZER_TEST
+    audio_tick();
 #endif
 }
 
@@ -464,6 +490,7 @@ static void font_glyph(char ch, uint8_t cols[5]) {
         {'W', {0x3F,0x40,0x38,0x40,0x3F}},
         {'X', {0x63,0x14,0x08,0x14,0x63}},
         {'Y', {0x07,0x08,0x70,0x08,0x07}},
+        {'Z', {0x61,0x51,0x49,0x45,0x43}},
         {'a', {0x20,0x54,0x54,0x54,0x78}},
         {'b', {0x7F,0x48,0x44,0x44,0x38}},
         {'c', {0x38,0x44,0x44,0x44,0x20}},
@@ -533,7 +560,7 @@ static void lcd_draw_text_scaled(int16_t x, int16_t y, const char *s, uint16_t f
     }
 }
 
-#if T90B_ADC_TEST || T90B_TEMP_TEST || T90B_FAULT_TEST
+#if T90B_ADC_TEST || T90B_TEMP_TEST || T90B_FAULT_TEST || T90B_BUZZER_TEST
 static void lcd_draw_text(uint16_t x, uint16_t y, const char *s, uint16_t fg, uint16_t bg) {
     lcd_draw_text_scaled((int16_t)x, (int16_t)y, s, fg, bg, 1U, false);
 }
@@ -597,6 +624,430 @@ static bool adc1_read_injected(uint8_t channel, uint16_t *sample) {
     *sample = (uint16_t)(ADC1_JDAT1 & 0x0FFFU);
     return true;
 }
+
+static uint16_t vin_mv_from_adc(uint16_t raw_vin) {
+    return (uint16_t)((((uint32_t)raw_vin * 0xC91UL) >> 12) * 0xB00UL >> 8);
+}
+
+/* --- Bit-banged I2C on PB6 (SCL) / PB7 (SDA) --- */
+static void i2c_delay(void) {
+    for (volatile uint32_t i = 0U; i < 24U; i++) {
+        __asm__ volatile("nop");
+    }
+}
+
+static inline void i2c_scl_high(void) {
+    GPIO_REG(GPIOB_BASE, GPIO_PBSC_OFF) = PIN_I2C_SCL;
+}
+
+static inline void i2c_scl_low(void) {
+    GPIO_REG(GPIOB_BASE, GPIO_PBC_OFF) = PIN_I2C_SCL;
+}
+
+static inline void i2c_sda_high(void) {
+    GPIO_REG(GPIOB_BASE, GPIO_PBSC_OFF) = PIN_I2C_SDA;
+}
+
+static inline void i2c_sda_low(void) {
+    GPIO_REG(GPIOB_BASE, GPIO_PBC_OFF) = PIN_I2C_SDA;
+}
+
+static inline bool i2c_sda_read(void) {
+    return (GPIO_REG(GPIOB_BASE, 0x10U) & PIN_I2C_SDA) != 0U;
+}
+
+/* Matches FUN_08010c58 */
+static void i2c_start(void) {
+    i2c_sda_high();
+    i2c_scl_high();
+    i2c_delay();
+    i2c_sda_low();
+    i2c_delay();
+    i2c_scl_low();
+}
+
+/* Matches FUN_08010c8c */
+static void i2c_stop(void) {
+    i2c_sda_low();
+    i2c_scl_high();
+    i2c_delay();
+    i2c_sda_high();
+}
+
+/* Matches FUN_08010bb0: returns true if ACK received */
+static bool i2c_write_byte(uint8_t byte) {
+    for (uint8_t bit = 0U; bit < 8U; bit++) {
+        if (byte & 0x80U) {
+            i2c_sda_high();
+        } else {
+            i2c_sda_low();
+        }
+        i2c_delay();
+        i2c_scl_high();
+        i2c_delay();
+        i2c_scl_low();
+        byte <<= 1;
+    }
+    i2c_sda_high();
+    i2c_delay();
+    i2c_scl_high();
+    i2c_delay();
+    uint8_t wait = 0U;
+    while (i2c_sda_read()) {
+        if (++wait > 250U) {
+            i2c_stop();
+            i2c_scl_low();
+            i2c_delay();
+            return false;
+        }
+        i2c_delay();
+    }
+    i2c_scl_low();
+    i2c_delay();
+    return true;
+}
+
+/* Matches FUN_08010b5c + FUN_080109c0 / FUN_08010b28 */
+static uint8_t i2c_read_byte(bool ack) {
+    uint8_t val = 0U;
+    i2c_sda_high();
+    for (uint8_t bit = 0U; bit < 8U; bit++) {
+        val <<= 1;
+        i2c_scl_high();
+        i2c_delay();
+        if (i2c_sda_read()) {
+            val |= 1U;
+        }
+        i2c_scl_low();
+        i2c_delay();
+    }
+    if (ack) {
+        i2c_sda_low();
+    } else {
+        i2c_sda_high();
+    }
+    i2c_delay();
+    i2c_scl_high();
+    i2c_delay();
+    i2c_scl_low();
+    i2c_delay();
+    return val;
+}
+
+/* Matches FUN_08010a6c */
+static uint8_t i2c_read_reg(uint8_t addr7, uint8_t reg) {
+    i2c_start();
+    const bool selected = i2c_write_byte((uint8_t)((addr7 & 0x7FU) << 1)) &&
+                          i2c_write_byte(reg);
+    i2c_stop();
+    if (!selected) {
+        return 0xFFU;
+    }
+    board_delay_ms(1U);
+    i2c_start();
+    if (!i2c_write_byte((uint8_t)(((addr7 & 0x7FU) << 1) | 1U))) {
+        i2c_stop();
+        return 0xFFU;
+    }
+    uint8_t val = i2c_read_byte(false);
+    i2c_stop();
+    return val;
+}
+
+/* Matches FUN_08010ab2 */
+static bool i2c_write_reg(uint8_t addr7, uint8_t reg, uint8_t val) {
+    i2c_start();
+    const bool written = i2c_write_byte((uint8_t)((addr7 & 0x7FU) << 1)) &&
+                         i2c_write_byte(reg) && i2c_write_byte(val);
+    i2c_stop();
+    return written;
+}
+
+#if !T90B_HEATER_ENABLED || T90B_HEAT_PRESETS
+/* CH224Q status and fixed-voltage selection, WCH CH224DS1 §5.2.3. */
+#define CH224Q_ADDR       0x22U
+#define CH224Q_STATUS     0x09U
+#define CH224Q_VOLTAGE    0x0AU
+#define CH224Q_PD_ACTIVE  0x08U
+#define CH224Q_EPR_ACTIVE 0x10U
+
+static uint16_t pd_select_max_voltage(void) {
+    const uint16_t profile_mv[] = {5000U, 9000U, 12000U, 15000U, 20000U, 28000U};
+
+    /* Wait for the CH224Q's autonomous startup contract before changing it. */
+    uint8_t status = 0U;
+    for (unsigned attempt = 0U; attempt < 40U; ++attempt) {
+        status = i2c_read_reg(CH224Q_ADDR, CH224Q_STATUS);
+        if (status != 0xFFU && (status & CH224Q_PD_ACTIVE)) {
+            break;
+        }
+        board_delay_ms(25U);
+    }
+    if (status == 0xFFU || !(status & CH224Q_PD_ACTIVE)) {
+        return 0U;
+    }
+
+    /* Try EPR first, then SPR. Accept only a profile delivered on VBUS. */
+    for (unsigned profile = 5U; profile > 0U; --profile) {
+        if (!i2c_write_reg(CH224Q_ADDR, CH224Q_VOLTAGE, (uint8_t)profile)) {
+            return 0U;
+        }
+        for (unsigned attempt = 0U; attempt < 36U; ++attempt) {
+            board_delay_ms(25U);
+            status = i2c_read_reg(CH224Q_ADDR, CH224Q_STATUS);
+            uint16_t raw_vin;
+            const uint8_t required = profile == 5U ? CH224Q_EPR_ACTIVE : CH224Q_PD_ACTIVE;
+            if (status == 0xFFU || !(status & required) ||
+                !adc1_read_injected(2U, &raw_vin)) {
+                continue;
+            }
+            const uint16_t vin = vin_mv_from_adc(raw_vin);
+            if (vin + 800U >= profile_mv[profile] && vin <= profile_mv[profile] + 800U) {
+                return profile_mv[profile];
+            }
+        }
+    }
+    return 0U;
+}
+#endif
+
+#if T90B_HEAT_PRESETS
+static uint16_t negotiated_mv;
+
+/* Output voltage (regular CH5) and current sense (regular CH6), as in
+   stock DMA slots 1 and 2. Sample during the existing foreground wait. */
+static uint16_t tip_deci_v, tip_centi_a, tip_deci_w;
+static bool meter_valid;
+
+void board_meter_wait(bool heating, uint16_t vin_mv) {
+    static uint32_t start_ms, start_on, sum_mv, sum_ma, sum_mw, samples;
+    static bool running, failed;
+    uint32_t now = board_millis();
+    if (!heating || !running) {
+        running = heating;
+        start_ms = now;
+        start_on = carrier_ticks;
+        sum_mv = sum_ma = sum_mw = samples = 0U;
+        failed = false;
+        meter_valid = !heating;
+        tip_deci_v = tip_centi_a = tip_deci_w = 0U;
+    }
+    if (!heating) {
+        board_delay_ms(50U);
+        return;
+    }
+
+    const uint32_t wait_start = now;
+    do {
+        if (!failed && HEAT_TIM_MODE == HEAT_PWM_MODE) {
+            uint16_t voltage, current;
+            if (!adc1_read_channel(5U, &voltage) || !adc1_read_channel(6U, &current)) {
+                failed = true;
+            } else if (HEAT_TIM_MODE == HEAT_PWM_MODE) {
+                const uint32_t mv = vin_mv_from_adc(voltage);
+                const uint32_t sense_mv = (current * 3217U) >> 12;
+                const uint32_t uncorrected_ma = sense_mv * 101U / 40U;
+                const uint32_t offset_ma = vin_mv * 22U / 9000U;
+                const uint32_t ma = uncorrected_ma > offset_ma ? uncorrected_ma - offset_ma : 0U;
+                sum_mv += mv;
+                sum_ma += ma;
+                sum_mw += mv * ma / 1000U;
+                ++samples;
+            }
+        }
+        board_delay_ms(1U);
+        uint32_t next = board_millis();
+        if (next == now) { /* Preserve the loop's bounded wait on a stopped tick. */
+            meter_valid = running = false;
+            return;
+        }
+        now = next;
+    } while (now - wait_start < 50U);
+
+    const uint32_t elapsed = now - start_ms;
+    if (elapsed >= 300U) {
+        const uint32_t on = carrier_ticks;
+        const uint32_t active = on - start_on;
+        meter_valid = !failed && (active == 0U || samples != 0U);
+        if (meter_valid) {
+            uint32_t n = samples ? samples : 1U;
+            tip_deci_v = (uint16_t)((sum_mv / n * active / elapsed + 50U) / 100U);
+            tip_centi_a = (uint16_t)((sum_ma / n * active / elapsed + 5U) / 10U);
+            tip_deci_w = (uint16_t)((sum_mw / n * active / elapsed + 50U) / 100U);
+        }
+        start_ms = now;
+        start_on = on;
+        sum_mv = sum_ma = sum_mw = samples = 0U;
+        failed = false;
+    }
+}
+
+/* Called with the carrier forced low, before control can resume. */
+static bool pd_update_heater_limit(uint16_t vin_mv) {
+    /* Minimum accepted cartridge resistances in stock FUN_0800d030. */
+    static const uint16_t min_tip_mohm[] = {1800U, 2000U, 5500U};
+    HEAT_TIM_CCR = 0U;
+    if (negotiated_mv == 0U || vin_mv + 800U < negotiated_mv ||
+        vin_mv > negotiated_mv + 800U) {
+        return false;
+    }
+    const uint8_t protocol = i2c_read_reg(CH224Q_ADDR, CH224Q_STATUS);
+    const uint8_t required = negotiated_mv == 28000U ? CH224Q_EPR_ACTIVE : CH224Q_PD_ACTIVE;
+    if (protocol == 0xFFU || !(protocol & required)) {
+        return false;
+    }
+    const uint8_t current_50ma = i2c_read_reg(CH224Q_ADDR, 0x50U);
+    if (current_50ma == 0U || current_50ma > 100U) {
+        return false;
+    }
+
+    /* Carrier duty <= I_PD * R_min / Vin. Use the higher voltage so that
+       supply droop cannot increase duty. Keep stock's group-specific margin. */
+    const uint32_t supply_mv = vin_mv > negotiated_mv ? vin_mv : negotiated_mv;
+    uint32_t permille = (current_50ma * 50U * min_tip_mohm[tip_group]) / supply_mv;
+    if (permille > 1000U) permille = 1000U;
+    if (tip_group != 2U) permille = (permille * 90U) / 100U;
+    HEAT_TIM_CCR = HEAT_PERIOD_TICKS * permille / 1000U;
+    return HEAT_TIM_CCR != 0U;
+}
+#endif
+
+/* Matches FUN_08010a0e */
+static void i2c_read_regs(uint8_t addr7, uint8_t reg, uint8_t len, uint8_t *buf) {
+    i2c_start();
+    i2c_write_byte((uint8_t)((addr7 & 0x7FU) << 1));
+    i2c_write_byte(reg);
+    i2c_start();
+    i2c_write_byte((uint8_t)(((addr7 & 0x7FU) << 1) | 1U));
+    for (uint8_t i = 0U; i < len; i++) {
+        buf[i] = i2c_read_byte((i + 1U) < len);
+    }
+    i2c_stop();
+}
+
+/* Matches FUN_08010ae0 + FUN_08012ba4 */
+static bool accel_init(void) {
+    gpio_config_pin(GPIOB_BASE, 6U, 1U, 1U, 0U);
+    gpio_config_pin(GPIOB_BASE, 7U, 1U, 1U, 0U);
+    GPIO_REG(GPIOB_BASE, 0x04U) |= PIN_I2C_SCL | PIN_I2C_SDA; /* Open-drain */
+    i2c_scl_high();
+    i2c_sda_high();
+
+    bool found = false;
+    for (uint8_t retry = 0U; retry < 3U; retry++) {
+        if (i2c_read_reg(QMA6100P_ADDR, 0x00U) == 0x90U) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+
+    i2c_write_reg(QMA6100P_ADDR, 0x36U, 0xB6U);
+    board_delay_ms(5U);
+    i2c_write_reg(QMA6100P_ADDR, 0x36U, 0x00U);
+    board_delay_ms(10U);
+    i2c_write_reg(QMA6100P_ADDR, 0x11U, 0x80U);
+    i2c_write_reg(QMA6100P_ADDR, 0x11U, 0x84U);
+    i2c_write_reg(QMA6100P_ADDR, 0x4AU, 0x20U);
+    i2c_write_reg(QMA6100P_ADDR, 0x56U, 0x01U);
+    i2c_write_reg(QMA6100P_ADDR, 0x5FU, 0x80U);
+    board_delay_ms(2U);
+    i2c_write_reg(QMA6100P_ADDR, 0x5FU, 0x00U);
+    board_delay_ms(10U);
+    i2c_write_reg(QMA6100P_ADDR, 0x0FU, 0x01U); /* +/- 2g */
+    i2c_write_reg(QMA6100P_ADDR, 0x10U, 0x61U); /* ODR */
+    i2c_write_reg(QMA6100P_ADDR, 0x11U, 0x84U); /* Active mode */
+    i2c_write_reg(QMA6100P_ADDR, 0x21U, 0x03U);
+    board_delay_ms(2U);
+    return true;
+}
+
+/* Matches FUN_08012c54: 14-bit signed X/Y/Z */
+static void accel_read_xyz(int16_t xyz[3]) {
+    uint8_t raw[6] = {0};
+    i2c_read_regs(QMA6100P_ADDR, 0x01U, 6U, raw);
+    for (uint8_t i = 0U; i < 3U; i++) {
+        int16_t v = (int16_t)((uint16_t)raw[i * 2U] | ((uint16_t)raw[i * 2U + 1U] << 8));
+        xyz[i] = (int16_t)(v >> 2);
+    }
+}
+
+/* Motion detection and six-sample auto-rotation use independent filters. */
+static void accel_poll(bool *motion_out) {
+    enum { MOTION_THRESHOLD = 240, MOTION_CONFIRM_SAMPLES = 3 };
+    static int32_t filtered[3];
+    static int32_t baseline[3];
+    static bool motion_initialized;
+    static uint8_t motion_samples;
+    static uint8_t rot_pos_cnt = 0U;
+    static uint8_t rot_neg_cnt = 0U;
+
+    if (!accel_ready) {
+        if (motion_out) {
+            *motion_out = false;
+        }
+        return;
+    }
+
+    int16_t xyz[3];
+    accel_read_xyz(xyz);
+
+#if T90B_BUZZER_TEST
+    for (unsigned axis = 0; axis < 3; axis++) {
+        buzzer_test_xyz[axis] = xyz[axis];
+    }
+#endif
+    /* Y is the display's vertical axis. At 2 g range, 900 counts is about 0.22 g. */
+    const int16_t vertical = xyz[1];
+    const int16_t threshold = 900;
+
+    /* Require six samples in the same direction before changing rotation. */
+    if (vertical < -threshold) {
+        rot_pos_cnt++;
+        rot_neg_cnt = 0U;
+        if (rot_pos_cnt >= 6U) {
+            rot_pos_cnt = 0U;
+            g_auto_rotate_180 = true;
+        }
+    } else if (vertical > threshold) {
+        rot_neg_cnt++;
+        rot_pos_cnt = 0U;
+        if (rot_neg_cnt >= 6U) {
+            rot_neg_cnt = 0U;
+            g_auto_rotate_180 = false;
+        }
+    } else {
+        rot_pos_cnt = 0U;
+        rot_neg_cnt = 0U;
+    }
+
+    /* Track a slow reference and reject brief excursions above the deadband.
+     * Fixed-point state retains small increments without integer truncation. */
+    bool displaced = false;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const int32_t sample = (int32_t)xyz[axis] * 256;
+        if (!motion_initialized) {
+            filtered[axis] = sample;
+            baseline[axis] = sample;
+        }
+        filtered[axis] += (sample - filtered[axis]) / 4;
+        const int32_t delta = filtered[axis] - baseline[axis];
+        baseline[axis] += delta / 16;
+        displaced |= delta > MOTION_THRESHOLD * 256 || delta < -MOTION_THRESHOLD * 256;
+    }
+    motion_initialized = true;
+    if (!displaced) {
+        motion_samples = 0U;
+    } else if (motion_samples < MOTION_CONFIRM_SAMPLES) {
+        ++motion_samples;
+    }
+
+    if (motion_out) {
+        *motion_out = motion_samples == MOTION_CONFIRM_SAMPLES;
+    }
+}
 #endif
 
 void board_set_heater_pwm(uint8_t duty_pct) {
@@ -656,7 +1107,11 @@ void board_init(void) {
     HEAT_TIM_CTRL1 = 0U;
     HEAT_TIM_PSC = 0U;
     HEAT_TIM_ARR = HEAT_PERIOD_TICKS - 1U;
+#if T90B_HEAT_PRESETS
+    HEAT_TIM_CCR = 0U;
+#else
     HEAT_TIM_CCR = HEAT_CARRIER_HIGH_TICKS;
+#endif
     HEAT_TIM_EVT = 1U;
     HEAT_TIM_CCEN = 1U;
     HEAT_TIM_CTRL1 = 1U;
@@ -712,6 +1167,16 @@ void board_init(void) {
     gpio_config_pin(GPIOA_BASE, 4U, 3U, 0U, 0U);
     gpio_config_pin(GPIOA_BASE, 5U, 3U, 0U, 0U);
     adc_initialized = adc1_init();
+    accel_ready = accel_init();
+#if T90B_HEAT_PRESETS
+    if (adc_initialized) {
+        negotiated_mv = pd_select_max_voltage();
+    }
+#elif !T90B_HEATER_ENABLED
+    if (adc_initialized && !T90B_BUZZER_TEST) {
+        pd_select_max_voltage();
+    }
+#endif
 
 
 
@@ -826,20 +1291,40 @@ void board_poll_inputs(btn_event_t *btn_a, btn_event_t *btn_b, uint32_t *faults,
         *btn_b = event_b;
     }
 
+#if T90B_BUZZER_TEST
+    static uint32_t last_accel_ms;
+    if (now - last_accel_ms >= 50U) {
+        last_accel_ms = now;
+        accel_poll(motion);
+    }
+    return;
+#endif
+
     bool settled = true;
+#if !T90B_BUZZER_TEST
+    const bool buzzer_was_active = audio_pause_for_adc();
+#endif
 #if T90B_HEATER_ENABLED
     /* Keep the carrier off through conversion and fault processing. */
     pwm_adc_paused = true;
     HEAT_TIM_MODE = HEAT_FORCE_LOW;
-    if (pwm_request_pct != 0U) {
+    if (pwm_request_pct != 0U || buzzer_was_active) {
         const uint32_t start = board_millis();
         board_delay_ms(HEAT_ADC_SETTLE_TICKS);
         settled = board_millis() - start >= HEAT_ADC_SETTLE_TICKS;
     }
+#elif !T90B_BUZZER_TEST
+    if (buzzer_was_active) {
+        board_delay_ms(2U);
+    }
 #endif
-    if (!settled || !adc_initialized || !adc1_read_injected(2U, &raw_vin) ||
-        !adc1_read_channel(3U, &raw_ntc) ||
-        !adc1_read_injected(4U, &raw_tip)) {
+    const bool adc_ok = settled && adc_initialized && adc1_read_injected(2U, &raw_vin) &&
+                        adc1_read_channel(3U, &raw_ntc) &&
+                        adc1_read_injected(4U, &raw_tip);
+#if !T90B_BUZZER_TEST
+    audio_resume_after_adc();
+#endif
+    if (!adc_ok) {
         if (faults) *faults = FAULT_SENSOR;
         if (tip_temp_dc) *tip_temp_dc = 0;
         if (vin_mv) *vin_mv = 0U;
@@ -863,7 +1348,12 @@ void board_poll_inputs(btn_event_t *btn_a, btn_event_t *btn_b, uint32_t *faults,
 #endif
 
     /* The reference's voltage index 3 reads injected ADC channel 2. */
-    const uint16_t measured_vin = (uint16_t)((((uint32_t)raw_vin * 0xC91UL) >> 12) * 0xB00UL >> 8);
+    const uint16_t measured_vin = vin_mv_from_adc(raw_vin);
+#if T90B_HEAT_PRESETS
+    if (!pd_update_heater_limit(measured_vin)) {
+        f |= FAULT_PD;
+    }
+#endif
     if (vin_mv) {
         *vin_mv = measured_vin;
     }
@@ -887,9 +1377,7 @@ void board_poll_inputs(btn_event_t *btn_a, btn_event_t *btn_b, uint32_t *faults,
     if (faults) {
         *faults = f;
     }
-    if (motion) {
-        *motion = false;
-    }
+    accel_poll(motion);
 #endif
 }
 
@@ -966,6 +1454,144 @@ static int16_t ntc_temperature_dc(uint16_t sample) {
     uint16_t span = points[i - 1U] - points[i];
     const int16_t fraction = (int16_t)((10U * (points[i - 1U] - sample) + span / 2U) / span);
     return ((int16_t)i - 31) * 10 + fraction;
+}
+#endif
+
+/* Stock buzzer output: PA7 AF5, TIM1 channel 1 complementary. */
+#define BUZZ_TIM_REG(off) (*(volatile uint32_t *)(0x40012C00UL + (off)))
+#define BUZZ_FORCE_INACTIVE 0x50U
+#define BUZZ_PWM2 0x70U
+
+void board_buzzer_init(void) {
+    RCC_APB2PCLKEN |= 1UL << 11;
+    __asm__ volatile("dsb");
+
+    BUZZ_TIM_REG(0x44U) = 0U;
+    BUZZ_TIM_REG(0x00U) = 0U;
+    BUZZ_TIM_REG(0x04U) = 1U << 8;
+    BUZZ_TIM_REG(0x0CU) = 0U;
+    BUZZ_TIM_REG(0x18U) = BUZZ_FORCE_INACTIVE;
+    BUZZ_TIM_REG(0x20U) = 1U << 2;
+    BUZZ_TIM_REG(0x28U) = 0U;
+    BUZZ_TIM_REG(0x2CU) = 16000000U / 2700U - 1U;
+    BUZZ_TIM_REG(0x30U) = 0U;
+    BUZZ_TIM_REG(0x34U) = 16000000U / 2700U / 2U;
+    BUZZ_TIM_REG(0x14U) = 1U;
+    BUZZ_TIM_REG(0x00U) = 1U;
+    BUZZ_TIM_REG(0x44U) = 1U << 15;
+    gpio_config_pin(GPIOA_BASE, 7U, 2U, 0U, 5U);
+}
+
+#if !T90B_BUZZER_TEST
+static
+#endif
+void board_buzzer_tone(uint16_t frequency_hz) {
+    BUZZ_TIM_REG(0x18U) = BUZZ_FORCE_INACTIVE;
+    if (frequency_hz != 0U) {
+        const uint32_t period = 16000000U / frequency_hz;
+        BUZZ_TIM_REG(0x2CU) = period - 1U;
+        BUZZ_TIM_REG(0x34U) = period / 2U;
+        BUZZ_TIM_REG(0x14U) = 1U;
+        BUZZ_TIM_REG(0x18U) = BUZZ_PWM2;
+    }
+}
+
+#if !T90B_BUZZER_TEST
+typedef struct {
+    uint16_t frequency_hz;
+    uint16_t duration_ms; /* Zero marks the end of a sequence. */
+} audio_note_t;
+
+static const audio_note_t startup_sound[] = {{1319, 95}, {1760, 95}, {2349, 150}, {0, 0}};
+static const audio_note_t target_sound[] = {{1976, 100}, {0, 45}, {2637, 165}, {0, 0}};
+static const audio_note_t key_sound[] = {{2700, 30}, {0, 0}};
+static const audio_note_t sleep_sound[] = {{1760, 100}, {1175, 180}, {0, 0}};
+static const audio_note_t *audio_note;
+static uint16_t audio_remaining_ms;
+static bool audio_adc_paused;
+
+static bool audio_pause_for_adc(void) {
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(primask) :: "memory");
+    audio_adc_paused = true;
+    const bool active_tone = audio_remaining_ms != 0U && audio_note->frequency_hz != 0U;
+    if (active_tone) {
+        board_buzzer_tone(0U);
+    }
+    __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");
+    return active_tone;
+}
+
+static void audio_resume_after_adc(void) {
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(primask) :: "memory");
+    audio_adc_paused = false;
+    if (audio_remaining_ms != 0U && audio_note->frequency_hz != 0U) {
+        board_buzzer_tone(audio_note->frequency_hz);
+    }
+    __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");
+}
+
+static void audio_tick(void) {
+    if (audio_remaining_ms == 0U || --audio_remaining_ms != 0U) {
+        return;
+    }
+    ++audio_note;
+    audio_remaining_ms = audio_note->duration_ms;
+    if (!audio_adc_paused) {
+        board_buzzer_tone(audio_note->frequency_hz);
+    }
+}
+
+void board_audio_play(audio_flag_t sound) {
+    const audio_note_t *sequence = 0;
+    switch (sound) {
+    case AUDIO_STARTUP: sequence = startup_sound; break;
+    case AUDIO_TARGET: sequence = target_sound; break;
+    case AUDIO_KEYS: sequence = key_sound; break;
+    case AUDIO_SLEEP: sequence = sleep_sound; break;
+    default: break;
+    }
+
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(primask) :: "memory");
+    if (sound != AUDIO_KEYS || audio_remaining_ms == 0U) {
+        audio_note = sequence;
+        audio_remaining_ms = sequence ? sequence->duration_ms : 0U;
+        board_buzzer_tone(sequence ? sequence->frequency_hz : 0U);
+    }
+    __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");
+}
+#else
+void board_buzzer_test_render(unsigned selection) {
+    static unsigned last_selection = UINT32_MAX;
+    static uint32_t last_draw_ms;
+    const uint32_t now_ms = board_millis();
+    const bool rotated = accel_ready && g_auto_rotate_180;
+    if (last_selection == selection && g_rotate_180 == rotated &&
+        (!accel_ready || now_ms - last_draw_ms < 250U)) {
+        return;
+    }
+    last_selection = selection;
+    last_draw_ms = now_ms;
+    g_rotate_180 = rotated;
+
+    const char *const labels[] = {"A:1 B:2 A+B:SONG", "A: 1 BEEP", "B: 2 BEEPS", "ARCADE MELODY"};
+    lcd_fill_rect(0U, 0U, LCD_W, LCD_H, 0U);
+    lcd_draw_text(6U, 2U, "BUZZER TEST", 0xFFFFU, 0U);
+    lcd_draw_text(6U, 11U, labels[selection], 0xFFFFU, 0U);
+    lcd_draw_text(6U, 20U, !accel_ready ? "ACCEL NOT FOUND" :
+                           rotated ? "ACCEL 180  HEAT OFF" : "ACCEL 0  HEAT OFF", 0xFFE0U, 0U);
+    if (accel_ready) {
+        const char axis_names[] = "XYZ";
+        for (unsigned axis = 0; axis < 3; axis++) {
+            const int16_t sample = buzzer_test_xyz[axis];
+            char label[8] = {axis_names[axis], sample < 0 ? '-' : '+'};
+            fmt_u16(label + 2, (uint16_t)(sample < 0 ? -sample : sample));
+            lcd_draw_text((uint16_t)(6U + 50U * axis), 30U, label, 0xFFFFU, 0U);
+        }
+    }
+    lcd_flush();
 }
 #endif
 
@@ -1053,6 +1679,16 @@ static void draw_cat_icon(uint8_t cat, int16_t cx, int16_t cy, uint16_t col) {
     }
 }
 
+static void draw_motion_icon(int16_t cx, int16_t cy, uint16_t col) {
+    lcd_fill_circle(cx, cy, 1, col);
+    lcd_fill_rect((uint16_t)(cx - 3), (uint16_t)(cy - 1), 1U, 3U, col);
+    lcd_fill_rect((uint16_t)(cx + 3), (uint16_t)(cy - 1), 1U, 3U, col);
+    lcd_put_px((int16_t)(cx - 2), (int16_t)(cy - 2), col);
+    lcd_put_px((int16_t)(cx - 2), (int16_t)(cy + 2), col);
+    lcd_put_px((int16_t)(cx + 2), (int16_t)(cy - 2), col);
+    lcd_put_px((int16_t)(cx + 2), (int16_t)(cy + 2), col);
+}
+
 static void fmt_vin_str(char *dst, uint16_t vin_mv) {
     uint16_t dv = (uint16_t)(vin_mv / 100U);
     fmt_u16(dst, (uint16_t)(dv / 10U));
@@ -1063,6 +1699,32 @@ static void fmt_vin_str(char *dst, uint16_t vin_mv) {
     dst[n++] = 'V';
     dst[n] = '\0';
 }
+
+#if T90B_HEAT_PRESETS
+static void draw_meter_value(int16_t x, int16_t y, uint16_t value, unsigned scale, char unit) {
+    char buf[12];
+    unsigned n = 0U;
+    if (meter_valid) {
+        fmt_u16(buf, (uint16_t)(value / scale));
+        while (buf[n]) ++n;
+        buf[n++] = '.';
+        if (scale == 100U) buf[n++] = (char)('0' + value / 10U % 10U);
+        buf[n++] = (char)('0' + value % 10U);
+    } else {
+        buf[n++] = '-';
+        buf[n++] = '-';
+    }
+    buf[n++] = unit;
+    buf[n] = 0;
+    lcd_draw_text_scaled(x, y, buf, COL_WHITE, COL_CARD_DK, 1U, true);
+}
+
+static void draw_tip_meter(int16_t x) {
+    draw_meter_value(x, 5, tip_deci_v, 10U, 'V');
+    draw_meter_value(x, 16, tip_centi_a, 100U, 'A');
+    draw_meter_value(x, 27, tip_deci_w, 10U, 'W');
+}
+#endif
 
 static int16_t temp_to_display(const t90b_state_t *state, int16_t temp_c) {
     if (state->prefs.temp_unit == TEMP_UNIT_F) {
@@ -1113,9 +1775,18 @@ static void render_standby_or_heat(const t90b_state_t *state, bool is_heat, int1
             if (pw < 3) pw = 3;
             lcd_fill_round_rect(47, 32, pw, 4, 2, COL_GREEN);
         }
+        if (state->motion_detected) {
+            draw_motion_icon(107, 24, COL_AMBER);
+        }
 
         /* Right Status Pill */
         lcd_fill_round_rect(115, 3, 43, 34, 6, COL_CARD_DK);
+#if T90B_HEAT_PRESETS
+        if (is_heat) {
+            draw_tip_meter(118);
+            return;
+        }
+#endif
         lcd_draw_text_scaled(119, 6, is_heat ? "HEAT" : "READY", is_heat ? COL_AMBER : COL_GREEN, COL_CARD_DK, 1U, true);
         if (is_heat) {
             fmt_u16(buf, state->heater_duty_pct);
@@ -1134,6 +1805,9 @@ static void render_standby_or_heat(const t90b_state_t *state, bool is_heat, int1
         lcd_stroke_round_rect(2, 2, 156, 36, 6, is_heat ? COL_AMBER : COL_BORDER);
         lcd_fill_round_rect(6, 5, 34, 10, 3, is_heat ? COL_AMBER_D : COL_BLUE_D);
         lcd_draw_text_scaled(9, 7, is_heat ? "PID" : "STBY", is_heat ? COL_AMBER : COL_BLUE, COL_BLACK, 1U, true);
+        if (state->motion_detected) {
+            draw_motion_icon(47, 10, COL_AMBER);
+        }
 
         fmt_u16(buf, (uint16_t)disp_live);
         lcd_draw_text_scaled(6, 19, buf, COL_WHITE, COL_CARD_DK, 2U, true);
@@ -1142,6 +1816,12 @@ static void render_standby_or_heat(const t90b_state_t *state, bool is_heat, int1
         fmt_u16(buf, (uint16_t)(disp_set > 0 ? disp_set : 0));
         lcd_draw_text_scaled(98, 6, buf, COL_AMBER, COL_CARD_DK, 1U, true);
 
+#if T90B_HEAT_PRESETS
+        if (is_heat) {
+            draw_tip_meter(120);
+            return;
+        }
+#endif
         lcd_draw_text_scaled(124, 6, vbuf, COL_GREEN, COL_CARD_DK, 1U, true);
 
         lcd_draw_text_scaled(78, 17, "PWM", COL_MUTED, COL_CARD_DK, 1U, true);
@@ -1158,15 +1838,66 @@ static void render_standby_or_heat(const t90b_state_t *state, bool is_heat, int1
     }
 }
 
-static void render_fault_screen(uint32_t faults) {
+static void draw_fault_temp(int16_t x, int16_t y, int16_t temp_dc) {
+    char buf[10];
+    char *digits = buf;
+    if (temp_dc < 0) {
+        *digits++ = '-';
+    }
+    const uint16_t magnitude = (uint16_t)(temp_dc < 0 ? -(int32_t)temp_dc : temp_dc);
+    fmt_u16(digits, magnitude / 10U);
+    while (*digits) {
+        ++digits;
+    }
+    *digits++ = '.';
+    *digits++ = (char)('0' + magnitude % 10U);
+    *digits = '\0';
+    lcd_draw_text_scaled(x, y, buf, COL_WHITE, COL_RED_D, 1U, true);
+}
+
+static void render_fault_screen(const t90b_state_t *state) {
+    const uint32_t faults = state->faults;
     const char *title = "FAULT";
     if (faults & FAULT_THERMAL) title = "HEAT ERR";
     else if (faults & (FAULT_SENSOR | FAULT_NTC)) title = "ADC OPEN";
     else if (faults & FAULT_TIP_MISSING) title = "NO TIP";
     else if (faults & FAULT_VOL_LOW) title = "VOL LOW";
+    else if (faults & FAULT_PD) title = "PD LIMIT";
 
     lcd_fill_round_rect(3, 3, 154, 34, 7, COL_RED_D);
     lcd_stroke_round_rect(3, 3, 154, 34, 7, COL_RED);
+    if ((faults & FAULT_THERMAL) && state->heat_error != HEAT_ERR_NONE) {
+        if (state->heat_trace_page != 0U) {
+            const unsigned index = (state->heat_trace_next + HEAT_TRACE_COUNT -
+                                    state->heat_trace_page) % HEAT_TRACE_COUNT;
+            const heat_trace_sample_t *sample = &state->heat_trace[index];
+            char value[12];
+            lcd_draw_text_scaled(8, 6, "HEAT TRACE", COL_WHITE, COL_RED_D, 1U, true);
+            lcd_draw_text_scaled(80, 6, "B:NEXT", COL_AMBER, COL_RED_D, 1U, true);
+            lcd_draw_text_scaled(8, 16, "TIP", COL_AMBER, COL_RED_D, 1U, true);
+            draw_fault_temp(32, 16, sample->tip_dc);
+            lcd_draw_text_scaled(80, 16, "PWM %", COL_AMBER, COL_RED_D, 1U, true);
+            fmt_u16(value, sample->duty_pct);
+            lcd_draw_text_scaled(116, 16, value, COL_WHITE, COL_RED_D, 1U, true);
+            const bool after = !state->heat_after_pending && state->heat_trace_page == 1U;
+            lcd_draw_text_scaled(8, 26, after ? "MS AFTER" : "MS BEFORE", COL_AMBER, COL_RED_D, 1U, true);
+            const uint32_t age_ms = after ? sample->ms - state->heat_trip_ms : state->heat_trip_ms - sample->ms;
+            fmt_u16(value, age_ms > UINT16_MAX ? UINT16_MAX : (uint16_t)age_ms);
+            lcd_draw_text_scaled(68, 26, value, COL_WHITE, COL_RED_D, 1U, true);
+            return;
+        }
+        const bool overtemp = state->heat_error == HEAT_ERR_OVERTEMP;
+        lcd_draw_text_scaled(8, 6, overtemp ? "HEAT ERR 01 LIMIT" : "HEAT ERR 02 RISE",
+                             COL_WHITE, COL_RED_D, 1U, true);
+        lcd_draw_text_scaled(8, 16, "TIP", COL_AMBER, COL_RED_D, 1U, true);
+        draw_fault_temp(32, 16, state->heat_error_tip_dc);
+        lcd_draw_text_scaled(80, 16, overtemp ? "LIM" : "BASE", COL_AMBER, COL_RED_D, 1U, true);
+        draw_fault_temp(110, 16, state->heat_error_reference_dc);
+        lcd_draw_text_scaled(8, 26, "SET", COL_AMBER, COL_RED_D, 1U, true);
+        draw_fault_temp(32, 26, (int16_t)(state->heat_error_target_c * 10));
+        lcd_draw_text_scaled(80, 26, "OFF B:LOG", COL_AMBER, COL_RED_D, 1U, true);
+        return;
+    }
     lcd_fill_circle(19, 20, 8, COL_RED);
     lcd_draw_text_scaled(17, 17, "!", COL_BLACK, COL_RED, 1U, true);
     lcd_draw_text_scaled(34, 9, title, COL_WHITE, COL_RED_D, 1U, true);
@@ -1210,7 +1941,7 @@ static void render_menu_screen(const t90b_state_t *state, int16_t dock_w[4], int
         }
     } else {
         const bool is_stack = (state->prefs.theme == UI_THEME_STACK);
-        const uint8_t count = is_stack ? 14U : ui_cat_item_count(state->menu_cat);
+        const uint8_t count = is_stack ? UI_MENU_ITEM_COUNT : ui_cat_item_count(state->menu_cat);
         const uint8_t active_local = is_stack ? state->menu_index : state->menu_item;
         const uint16_t acc = cat_accent(state->menu_cat);
         const uint16_t dim = cat_dim(state->menu_cat);
@@ -1299,6 +2030,7 @@ void board_render_ui(const t90b_state_t *state) {
     static ui_screen_t last_screen = (ui_screen_t)255;
     static int16_t last_temp = -999;
     static uint32_t last_faults = 0xFFFFFFFFUL;
+    static uint8_t last_trace_page;
     static uint8_t last_menu = 255U;
     static uint8_t last_cat = 255U;
     static uint8_t last_duty = 255U;
@@ -1306,7 +2038,10 @@ void board_render_ui(const t90b_state_t *state) {
     static uint8_t last_toast = 0U;
     static bool last_dock = true;
     static bool last_edit = false;
+    static bool last_rot180 = false;
+    static bool last_motion = false;
     static uint8_t last_theme = 255U;
+    static uint8_t last_audio = 255U;
     static int16_t dock_w_q4[4] = {86 << 4, 20 << 4, 20 << 4, 20 << 4};
     static int16_t list_scroll_q8 = 0;
 
@@ -1326,7 +2061,11 @@ void board_render_ui(const t90b_state_t *state) {
     if (!state) {
         return;
     }
-    g_rotate_180 = (state->prefs.rotate_180 != 0U);
+    if (state->prefs.rotate_180 == 2U) {
+        g_rotate_180 = accel_ready ? g_auto_rotate_180 : false;
+    } else {
+        g_rotate_180 = (state->prefs.rotate_180 != 0U);
+    }
 
 #if T90B_ADC_TEST || T90B_TEMP_TEST
     char buf[16];
@@ -1424,8 +2163,17 @@ void board_render_ui(const t90b_state_t *state) {
 
 #if T90B_HEAT_PRESETS
     const int16_t display_temp = (state->tip_temp_dc + 5) / 10;
+    static uint16_t last_meter_v, last_meter_a, last_meter_w;
+    static bool last_meter_valid;
+    const bool meter_changed = state->screen == UI_SCREEN_MAIN_HEAT &&
+        (last_meter_valid != meter_valid || last_meter_v != tip_deci_v ||
+         last_meter_a != tip_centi_a || last_meter_w != tip_deci_w);
+    last_meter_v = tip_deci_v;
+    last_meter_a = tip_centi_a;
+    last_meter_w = tip_deci_w;
+    last_meter_valid = meter_valid;
     static uint16_t last_preset;
-    bool preset_changed = state->preset_c != last_preset;
+    bool preset_changed = state->preset_c != last_preset || meter_changed;
     last_preset = state->preset_c;
 #elif T90B_HEAT_TOGGLE_TEST
     const int16_t display_temp = state->tip_temp_dc;
@@ -1440,28 +2188,36 @@ void board_render_ui(const t90b_state_t *state) {
         !preset_changed &&
         display_temp == last_temp &&
         state->faults == last_faults &&
+        state->heat_trace_page == last_trace_page &&
         state->menu_index == last_menu &&
         state->menu_cat == last_cat &&
         state->menu_in_dock == last_dock &&
         state->menu_editing == last_edit &&
         state->prefs.theme == last_theme &&
+        state->prefs.audio_flags == last_audio &&
         state->heater_duty_pct == last_duty &&
         g_hold_pct == last_hold &&
         state->toast_ticks == last_toast &&
+        g_rotate_180 == last_rot180 &&
+        state->motion_detected == last_motion &&
         !state->menu_editing) {
         return;
     }
     last_screen = state->screen;
     last_temp = display_temp;
     last_faults = state->faults;
+    last_trace_page = state->heat_trace_page;
     last_menu = state->menu_index;
     last_cat = state->menu_cat;
     last_dock = state->menu_in_dock;
     last_edit = state->menu_editing;
     last_theme = state->prefs.theme;
+    last_audio = state->prefs.audio_flags;
     last_duty = state->heater_duty_pct;
     last_hold = g_hold_pct;
     last_toast = state->toast_ticks;
+    last_rot180 = g_rotate_180;
+    last_motion = state->motion_detected;
 
     lcd_fill_rect(0U, 0U, LCD_W, LCD_H, COL_BLACK);
     if (state->screen == UI_SCREEN_BOOT_LOGO) {
@@ -1472,14 +2228,18 @@ void board_render_ui(const t90b_state_t *state) {
     } else if (state->screen == UI_SCREEN_MENU) {
         render_menu_screen(state, dock_w_q4, list_scroll_q8);
     } else if (state->faults != FAULT_NONE) {
-        render_fault_screen(state->faults);
+        render_fault_screen(state);
     } else if (state->screen == UI_SCREEN_SLEEP) {
-        char tbuf[10];
         lcd_fill_round_rect(4, 6, 42, 28, 7, COL_INDIGO_D);
         draw_cat_icon(1U, 15, 20, COL_INDIGO);
         lcd_draw_text_scaled(23, 17, "ZZZ", COL_INDIGO, COL_INDIGO_D, 1U, true);
+#if T90B_HEAT_PRESETS
+        lcd_draw_text_scaled(56, 16, "HEATER OFF", COL_MUTED, COL_BLACK, 1U, true);
+#else
+        char tbuf[10];
         fmt_u16(tbuf, (uint16_t)temp_to_display(state, (int16_t)state->prefs.sleep_temp_c));
         lcd_draw_text_scaled(56, 10, tbuf, COL_MUTED, COL_BLACK, 3U, true);
+#endif
     } else if (state->screen == UI_SCREEN_SETPOINT) {
         char sbuf[10];
         const int16_t sp = (int16_t)state->prefs.setpoint_c;

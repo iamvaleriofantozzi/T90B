@@ -28,7 +28,7 @@ SRCS := $(SRC_DIR)/startup.c \
 
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
-.PHONY: all clean test lcd-test adc-test temp-test fault-test heat-probe heater-off-test heater-pulse heater-100-test heater-presets
+.PHONY: all clean test lcd-test adc-test temp-test fault-test heat-probe heater-off-test heater-pulse heater-100-test heater-presets buzzer-test
 
 all: $(TARGET_BIN) $(TARGET_ATK)
 
@@ -43,6 +43,9 @@ temp-test:
 
 fault-test:
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/fault-test EXTRA_CFLAGS="-DT90B_FAULT_TEST=1 -DT90B_HEATER_ENABLED=0" all
+
+buzzer-test:
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/buzzer-test EXTRA_CFLAGS="-DT90B_BUZZER_TEST=1 -DT90B_HEATER_OFF_TEST=1 -DT90B_HEATER_ENABLED=0" all
 
 heater-off-test:
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/heater-off-test EXTRA_CFLAGS="-DT90B_HEATER_OFF_TEST=1 -DT90B_HEATER_ENABLED=0" all
@@ -83,6 +86,11 @@ test: $(BUILD_DIR)
 	$(HOST_CC) -Wall -Wextra -Werror -std=c11 -I$(INC_DIR) -DHOST_TEST -DT90B_HEATER_ENABLED=1 \
 		$(SRC_DIR)/ui.c $(SRC_DIR)/heater.c tests/test_ui.c -o $(TEST_BIN)_pwm_mock
 	./$(TEST_BIN)_pwm_mock
+
+	$(HOST_CC) -Wall -Wextra -Werror -std=c11 -I$(INC_DIR) -DHOST_TEST -DT90B_HEATER_ENABLED=1 \
+		-DT90B_HEAT_PROBE=1 -DT90B_HEAT_PRESETS=1 -DT90B_HEAT_TOGGLE_TEST=1 \
+		$(SRC_DIR)/ui.c $(SRC_DIR)/heater.c tests/test_preset_approach.c -o $(TEST_BIN)_presets
+	./$(TEST_BIN)_presets
 
 clean:
 	rm -rf $(BUILD_DIR)

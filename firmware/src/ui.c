@@ -15,7 +15,7 @@ uint16_t next_heat_preset(uint16_t current_c) {
 #endif
 
 #define UI_CAT_COUNT  4U
-#define UI_ITEM_COUNT 14U
+#define UI_AUDIO_FIRST_ITEM 14U
 
 static const char *const k_cat_names[UI_CAT_COUNT] = {
     "Thermal",
@@ -24,30 +24,43 @@ static const char *const k_cat_names[UI_CAT_COUNT] = {
     "System"
 };
 
-/* Flat table of all 14 settings grouped by category (0..3). */
-static const ui_menu_item_t k_menu_items[UI_ITEM_COUNT] = {
+/* Flat table of settings grouped by category (0..3). */
+static const ui_menu_item_t k_menu_items[UI_MENU_ITEM_COUNT] = {
     /* 0: Thermal (3 items: flat 0..2) */
     {"Temp Step",  0U, MENU_ITEM_NUM,    1,   25,   1},
     {"Temp Unit",  0U, MENU_ITEM_CYCLE,  0,   1,    1},
     {"Calib",      0U, MENU_ITEM_NUM,   -30,  30,   1},
     /* 1: Sleep (4 items: flat 3..6) */
     {"Wake Heat",  1U, MENU_ITEM_TOGGLE, 0,   1,    1},
+#if T90B_HEAT_PRESETS
+    {"Sleep Temp", 1U, MENU_ITEM_INFO,   0,   0,    0},
+#else
     {"Sleep Temp", 1U, MENU_ITEM_NUM,    80,  300,  10},
+#endif
     {"Sleep Time", 1U, MENU_ITEM_NUM,    0,   600,  30},
     {"Auto Off",   1U, MENU_ITEM_NUM,    0,   900,  60},
     /* 2: Power (3 items: flat 7..9) */
     {"Vin Info",   2U, MENU_ITEM_INFO,   0,   0,    0},
+#if T90B_HEATER_ENABLED && !T90B_HEAT_PRESETS
     {"Work Vol",   2U, MENU_ITEM_CYCLE,  0,   3,    1},
+#else
+    {"Work Vol",   2U, MENU_ITEM_INFO,   0,   0,    0},
+#endif
     {"Power Trim", 2U, MENU_ITEM_NUM,   -20,  20,   1},
-    /* 3: System (4 items: flat 10..13) */
+    /* 3: System (9 items: flat 10..18) */
     {"Menu Theme", 3U, MENU_ITEM_CYCLE,  0,   1,    1},
-    {"Rotate 180", 3U, MENU_ITEM_TOGGLE, 0,   1,    1},
+    {"Rotate 180", 3U, MENU_ITEM_CYCLE,  0,   2,    1},
     {"Restore",    3U, MENU_ITEM_ACTION, 0,   0,    0},
-    {"T90B Open",  3U, MENU_ITEM_INFO,   0,   0,    0}
+    {"T90B Open",  3U, MENU_ITEM_INFO,   0,   0,    0},
+    {"Audio All",  3U, MENU_ITEM_TOGGLE, 0,   1,    1},
+    {"Boot Sound", 3U, MENU_ITEM_TOGGLE, 0,   1,    1},
+    {"Temp Sound", 3U, MENU_ITEM_TOGGLE, 0,   1,    1},
+    {"Key Sound",  3U, MENU_ITEM_TOGGLE, 0,   1,    1},
+    {"Sleep Snd",  3U, MENU_ITEM_TOGGLE, 0,   1,    1}
 };
 
 static const uint8_t k_cat_offsets[UI_CAT_COUNT] = {0U, 3U, 7U, 10U};
-static const uint8_t k_cat_counts[UI_CAT_COUNT]  = {3U, 4U, 3U, 4U};
+static const uint8_t k_cat_counts[UI_CAT_COUNT]  = {3U, 4U, 3U, 9U};
 
 const char *ui_cat_name(uint8_t cat) {
     return (cat < UI_CAT_COUNT) ? k_cat_names[cat] : "";
@@ -65,14 +78,14 @@ uint8_t ui_cat_flat_index(uint8_t cat, uint8_t item_in_cat) {
 }
 
 const ui_menu_item_t *ui_menu_item_info(uint8_t flat_index) {
-    if (flat_index >= UI_ITEM_COUNT) {
+    if (flat_index >= UI_MENU_ITEM_COUNT) {
         return &k_menu_items[0];
     }
     return &k_menu_items[flat_index];
 }
 
 const char *ui_menu_label(uint8_t index) {
-    if (index >= UI_ITEM_COUNT) {
+    if (index >= UI_MENU_ITEM_COUNT) {
         return "";
     }
     return k_menu_items[index].label;
@@ -133,6 +146,11 @@ void ui_format_item_value(const t90b_state_t *state, uint8_t flat_index, char *b
         return;
     }
     p = state->menu_editing ? &state->edit_prefs : &state->prefs;
+    if (flat_index >= UI_AUDIO_FIRST_ITEM && flat_index < UI_MENU_ITEM_COUNT) {
+        const uint8_t mask = (uint8_t)(1U << (flat_index - UI_AUDIO_FIRST_ITEM));
+        str_copy(buf, buf_len, (p->audio_flags & mask) ? "ON" : "OFF");
+        return;
+    }
     switch (flat_index) {
     case 0: /* Temp Step */
         append_int(buf, buf_len, (int32_t)p->temp_step_c, false, "C");
@@ -147,7 +165,11 @@ void ui_format_item_value(const t90b_state_t *state, uint8_t flat_index, char *b
         str_copy(buf, buf_len, p->power_on_heat ? "ON" : "OFF");
         break;
     case 4: /* Sleep Temp */
+#if T90B_HEAT_PRESETS
+        str_copy(buf, buf_len, "Off");
+#else
         append_int(buf, buf_len, (int32_t)p->sleep_temp_c, false, "C");
+#endif
         break;
     case 5: /* Sleep Time */
         if (p->sleep_time_s == 0U) {
@@ -180,10 +202,14 @@ void ui_format_item_value(const t90b_state_t *state, uint8_t flat_index, char *b
         break;
     }
     case 8: /* Work Vol */
+#if T90B_HEATER_ENABLED && !T90B_HEAT_PRESETS
         if (p->work_vol_mv == 0U) str_copy(buf, buf_len, "Auto");
         else if (p->work_vol_mv >= 20000U) str_copy(buf, buf_len, "20V");
         else if (p->work_vol_mv >= 12000U) str_copy(buf, buf_len, "12V");
         else str_copy(buf, buf_len, "9V");
+#else
+        str_copy(buf, buf_len, "Auto");
+#endif
         break;
     case 9: /* Power Trim */
         append_int(buf, buf_len, (int32_t)p->power_trim, true, "%");
@@ -192,7 +218,7 @@ void ui_format_item_value(const t90b_state_t *state, uint8_t flat_index, char *b
         str_copy(buf, buf_len, (p->theme == UI_THEME_STACK) ? "Stack" : "Dock");
         break;
     case 11: /* Rotate 180 */
-        str_copy(buf, buf_len, p->rotate_180 ? "ON" : "OFF");
+        str_copy(buf, buf_len, (p->rotate_180 == 2U) ? "Auto" : (p->rotate_180 ? "ON" : "OFF"));
         break;
     case 12: /* Restore */
         str_copy(buf, buf_len, "Hold B");
@@ -215,9 +241,10 @@ void prefs_load_defaults(t90b_prefs_t *prefs) {
     prefs->temp_step_c   = 5U;
     prefs->temp_unit     = TEMP_UNIT_C;
     prefs->language      = 0U;
-    prefs->rotate_180    = 0U;
+    prefs->rotate_180    = 2U; /* Auto */
     prefs->power_on_heat = 0U;
     prefs->theme         = UI_THEME_DOCK;
+    prefs->audio_flags   = AUDIO_ALL;
     prefs->sleep_time_s  = 180U;
     prefs->stdby_time_s  = 180U;
     prefs->work_vol_mv   = 20000U;
@@ -266,7 +293,7 @@ static void ui_show_toast(t90b_state_t *state, const char *msg) {
 
 static void sync_menu_indices(t90b_state_t *state) {
     if (state->prefs.theme == UI_THEME_STACK) {
-        if (state->menu_index >= UI_ITEM_COUNT) {
+        if (state->menu_index >= UI_MENU_ITEM_COUNT) {
             state->menu_index = 0U;
         }
         state->menu_cat = k_menu_items[state->menu_index].cat;
@@ -352,10 +379,13 @@ static void activate_menu_item(t90b_state_t *state) {
             sync_menu_indices(state);
             ui_show_toast(state, (state->prefs.theme == UI_THEME_STACK) ? "Stack" : "Dock");
             break;
-        case 11: /* Rotate 180 */
-            state->prefs.rotate_180 = state->prefs.rotate_180 ? 0U : 1U;
+        case 11: /* Rotate 180 (OFF -> ON -> Auto) */
+            state->prefs.rotate_180 = (uint8_t)((state->prefs.rotate_180 + 1U) % 3U);
             break;
         default:
+            if (idx >= UI_AUDIO_FIRST_ITEM && idx < UI_MENU_ITEM_COUNT) {
+                state->prefs.audio_flags ^= (uint8_t)(1U << (idx - UI_AUDIO_FIRST_ITEM));
+            }
             break;
         }
         state->edit_prefs = state->prefs;
@@ -386,6 +416,15 @@ void ui_init(t90b_state_t *state, uint8_t factory_flag, const t90b_prefs_t *init
     state->menu_editing = false;
     state->factory_flag = factory_flag;
     state->faults = FAULT_NONE;
+    state->heat_error = HEAT_ERR_NONE;
+    state->heat_error_tip_dc = 0;
+    state->heat_error_reference_dc = 0;
+    state->heat_error_target_c = 0;
+    state->heat_trip_ms = 0U;
+    state->heat_after_pending = false;
+    state->heat_trace_next = 0U;
+    state->heat_trace_count = 0U;
+    state->heat_trace_page = 0U;
     state->tip_temp_dc = 250;
     state->vin_mv = 20000U;
     state->motion_detected = false;
@@ -494,7 +533,7 @@ void ui_step(t90b_state_t *state, uint32_t now_ms, btn_event_t btn_a, btn_event_
             break;
         }
 #endif
-#if !T90B_HEAT_TOGGLE_TEST
+#if !T90B_HEAT_TOGGLE_TEST || T90B_HEAT_PRESETS
         const uint32_t sleep_ms = (uint32_t)state->prefs.sleep_time_s * 1000U;
         if (sleep_ms > 0U && (now_ms - state->last_activity_ms) >= sleep_ms) {
             ui_enter(state, UI_SCREEN_SLEEP, now_ms);
@@ -561,7 +600,7 @@ void ui_step(t90b_state_t *state, uint32_t now_ms, btn_event_t btn_a, btn_event_
                 state->menu_item = (uint8_t)((state->menu_item + cnt + dir) % cnt);
                 sync_menu_indices(state);
             } else {
-                state->menu_index = (uint8_t)((state->menu_index + UI_ITEM_COUNT + dir) % UI_ITEM_COUNT);
+                state->menu_index = (uint8_t)((state->menu_index + UI_MENU_ITEM_COUNT + dir) % UI_MENU_ITEM_COUNT);
                 sync_menu_indices(state);
             }
         }
@@ -569,7 +608,11 @@ void ui_step(t90b_state_t *state, uint32_t now_ms, btn_event_t btn_a, btn_event_
 
     case UI_SCREEN_SLEEP:
         if (any_btn || state->motion_detected) {
+#if T90B_HEAT_PRESETS
+            ui_enter(state, UI_SCREEN_STANDBY, now_ms);
+#else
             ui_enter(state, UI_SCREEN_MAIN_HEAT, now_ms);
+#endif
             break;
         }
         stdby_ms = (uint32_t)state->prefs.stdby_time_s * 1000U;
