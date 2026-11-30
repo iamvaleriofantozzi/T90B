@@ -36,6 +36,7 @@ Implemented a modular, warning-free (`-Wall -Wextra -Werror`) C11 firmware in [`
 - ✅ **RGB565 Framebuffer & UI:** 12,800-byte RAM framebuffer rendered over 16-bit `SPI1`, verified on-screen with custom glyphs, boot logo, standby screen, and 16-item menu navigation (`A` + `B`).
 - ✅ **Live Sensing & Safety Gates:** Hardware-verified `Vin` undervoltage (`VOL LOW`), tip detection (`NO TIP` vs `HEATER OFF`), NTC/tip ADC response, and fault latching/arming logic in [`firmware/src/heater.c`](firmware/src/heater.c).
 - ✅ **Automated Testing:** Host unit tests ([`firmware/tests/test_ui.c`](firmware/tests/test_ui.c)) and Unicorn CPU differential verification ([`firmware/sim/verify_differential.py`](firmware/sim/verify_differential.py)).
+- ✅ **Tuned Heater PID:** honest rise-rate forecast with ADC spike rejection, linear approach law across the preset band, device-calibrated hold bias and a self-learning band-limited integral — reaches 400 °C with ~0.1 °C overshoot and holds ([`docs/reconstruction/pid-tuning.md`](docs/reconstruction/pid-tuning.md)).
 
 ---
 
