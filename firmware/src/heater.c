@@ -45,8 +45,15 @@
 #define PID_MAINTAIN_INCREASE_PER_MS 15
 #define PID_MAINTAIN_KP 1500
 #define PID_MAINTAIN_PCT_PER_C 3
+#define PID_MAINTAIN_HEADROOM (6 * PID_SCALE)
+#define PID_MAINTAIN_RATE_GAIN 200
+#define PID_MAINTAIN_RATE_LIMIT (3 * PID_SCALE)
+#define PID_MAINTAIN_FAST_RISE_DC 25
+#define PID_MAINTAIN_FAST_BRAKE 300
+#define PID_MAINTAIN_SHED_DC 20
 #define PID_COAST_PCT_PER_C 8
 #define PID_COAST_GUARD_DC 15 /* Degrees left where the forecast forces a coast. */
+#define THERMAL_LIMIT_JUMP_DC 80
 #endif
 /* A tip cannot physically move more than a few degrees per sample window;
  * reject lone conversion spikes (PWM/ADC noise) instead of tripping on them. */
@@ -168,9 +175,7 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
             guard_coast = true;
         } /* else: the taper ceiling above still applies. */
     } else {
-        /* Blend toward the fine gains between 15 and 5 C below target.
-         * The fine PID acts on both signs of error. Above target the output
-         * ceiling sheds power faster, since the heater can only add heat. */
+        /* Blend toward the fine gains between 15 and 5 C below target. */
         const int32_t blend_width = PID_MAINTAIN_ENTER_DC - PID_MAINTAIN_FULL_DC;
         int32_t approach_weight = error_dc - PID_MAINTAIN_FULL_DC;
         if (approach_weight < 0) {
@@ -183,18 +188,33 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
             (proportional - fine_proportional) * approach_weight / blend_width;
         const int32_t coast_slope = PID_COAST_PCT_PER_C * (PID_SCALE / 10);
         const int32_t fine_slope = PID_MAINTAIN_PCT_PER_C * (PID_SCALE / 10);
-        const int32_t slope = error_dc < 0 ? coast_slope :
-            fine_slope + (coast_slope - fine_slope) * approach_weight / blend_width;
-        int32_t coast_limit = hold_bias + error_dc * slope -
-            (rate_dc > 0 ? rate_dc * PID_BRAKE_PER_DC_RATE : 0);
+        const int32_t slope = fine_slope +
+            (coast_slope - fine_slope) * approach_weight / blend_width;
+        const int32_t fine_weight = blend_width - approach_weight;
+        const int32_t approach_brake = rate_dc > 0 ? rate_dc * PID_BRAKE_PER_DC_RATE : 0;
+        const int32_t fine_brake = rate_dc > PID_MAINTAIN_FAST_RISE_DC
+            ? (rate_dc - PID_MAINTAIN_FAST_RISE_DC) * PID_MAINTAIN_FAST_BRAKE : 0;
+        int32_t coast_limit = hold_bias + error_dc * slope +
+            (PID_MAINTAIN_HEADROOM * fine_weight -
+             approach_brake * approach_weight - fine_brake * fine_weight) / blend_width;
+        if (error_dc < -PID_MAINTAIN_SHED_DC) {
+            coast_limit += (error_dc + PID_MAINTAIN_SHED_DC) * (coast_slope - fine_slope);
+        }
         if (coast_limit < 0) {
             coast_limit = 0;
         } else if (coast_limit > PID_LIMIT) {
             coast_limit = PID_LIMIT;
         }
         ceiling = coast_limit;
-        /* Falling samples may release damping but cannot add a boost. */
-        damping = -rise;
+        /* Around the target, use the same bounded rate feedback in both
+         * directions. Keep stronger braking during the initial approach. */
+        int32_t fine_damping = -rate_dc * PID_MAINTAIN_RATE_GAIN;
+        if (fine_damping > PID_MAINTAIN_RATE_LIMIT) {
+            fine_damping = PID_MAINTAIN_RATE_LIMIT;
+        } else if (fine_damping < -PID_MAINTAIN_RATE_LIMIT) {
+            fine_damping = -PID_MAINTAIN_RATE_LIMIT;
+        }
+        damping = (fine_damping * fine_weight - rise * approach_weight) / blend_width;
         const int32_t ramp_limit = ctrl->pid_previous_request +
             (new_sample
                  ? (int32_t)elapsed_ms * PID_MAINTAIN_INCREASE_PER_MS
@@ -212,14 +232,27 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
             /* Bidirectional integral trimmed to the near-target band: it
              * learns the true holding duty of this tip, above or below the
              * built-in estimate. */
-            integral += error_dc * (int32_t)elapsed_ms;
+            int32_t integral_step = error_dc * (int32_t)elapsed_ms;
+#if T90B_HEAT_PRESETS
+            if (ctrl->pid_maintaining) {
+                integral_step /= 2;
+            }
+#endif
+            integral += integral_step;
             if (integral > PID_INTEGRAL_LIMIT) {
                 integral = PID_INTEGRAL_LIMIT;
             } else if (integral < -PID_INTEGRAL_LIMIT) {
                 integral = -PID_INTEGRAL_LIMIT;
             }
         }
-        if (integral <= ctrl->pid_integral || pd + integral / PID_I_DIVISOR <= ceiling) {
+        const int32_t integral_request = pd + integral / PID_I_DIVISOR;
+        bool block_negative_windup = false;
+#if T90B_HEAT_PRESETS
+        block_negative_windup = ctrl->pid_maintaining &&
+            integral < ctrl->pid_integral && (ceiling == 0 || integral_request < 0);
+#endif
+        if (!block_negative_windup &&
+            (integral <= ctrl->pid_integral || integral_request <= ceiling)) {
             ctrl->pid_integral = integral;
         }
     }
@@ -251,6 +284,7 @@ void heater_init(heater_ctrl_t *ctrl) {
 #endif
 #if T90B_HEAT_PRESETS
     ctrl->cooldown_low_dc = 0;
+    ctrl->thermal_limit_pending = false;
 #endif
     board_set_heater_pwm(0U);
 }
@@ -282,6 +316,9 @@ bool heater_rearm(heater_ctrl_t *ctrl, uint32_t faults, bool sensor_valid, uint3
 #if T90B_HEAT_TOGGLE_TEST
     ctrl->checking_rise = false;
     ctrl->sensor_rejects = SENSOR_FILTER_RESET;
+#if T90B_HEAT_PRESETS
+    ctrl->thermal_limit_pending = false;
+#endif
 #elif T90B_HEAT_PROBE
     ctrl->armed_since_ms = now_ms;
 #endif
@@ -327,7 +364,12 @@ uint8_t heater_step(heater_ctrl_t *ctrl, bool heat_requested, int16_t target_c,
 #if T90B_HEAT_TOGGLE_TEST
     /* Scale the 100 C holding estimate with heat loss to a nominal 25 C room. */
     const int32_t hold_bias = PID_HOLD_BIAS * (target_c - 25) / 75;
-    const int32_t requested_pct = pid_request(ctrl, error_dc, actual_dc, hold_bias, now_ms);
+    int32_t requested_pct = pid_request(ctrl, error_dc, actual_dc, hold_bias, now_ms);
+#if T90B_HEAT_PRESETS
+    if (ctrl->thermal_limit_pending) {
+        requested_pct = 0;
+    }
+#endif
 #else
     const int32_t requested_pct = (error_dc / 10) * 2;
 #endif
@@ -395,8 +437,8 @@ static void sensor_filter_step(heater_ctrl_t *ctrl, t90b_state_t *ui) {
     ui->tip_temp_dc = ctrl->sensor_last_dc;
 }
 
-static void record_heat_trace(t90b_state_t *ui, uint32_t now_ms, uint8_t prior_duty) {
-    ui->heat_trace[ui->heat_trace_next] = (heat_trace_sample_t){now_ms, ui->tip_temp_dc, prior_duty};
+static void record_heat_trace(t90b_state_t *ui, uint32_t now_ms, int16_t tip_dc, uint8_t prior_duty) {
+    ui->heat_trace[ui->heat_trace_next] = (heat_trace_sample_t){now_ms, tip_dc, prior_duty};
     ui->heat_trace_next = (uint8_t)((ui->heat_trace_next + 1U) % HEAT_TRACE_COUNT);
     if (ui->heat_trace_count < HEAT_TRACE_COUNT) {
         ++ui->heat_trace_count;
@@ -418,6 +460,11 @@ audio_flag_t heater_ui_step(heater_ctrl_t *ctrl, t90b_state_t *ui, uint32_t now_
 #if T90B_HEAT_TOGGLE_TEST
     heat_error_t heat_error = HEAT_ERR_NONE;
     int16_t heat_error_reference_dc = 0;
+#if T90B_HEAT_PRESETS
+    const int16_t raw_tip_dc = ui->tip_temp_dc;
+    const int16_t prior_tip_dc = ctrl->sensor_rejects == SENSOR_FILTER_RESET
+        ? raw_tip_dc : ctrl->sensor_last_dc;
+#endif
     sensor_filter_step(ctrl, ui);
     /* Check the response to the previous command before issuing the next one. */
     if (ctrl->armed && ctrl->duty_pct >= RISE_CHECK_DUTY && ui->faults == FAULT_NONE) {
@@ -453,6 +500,27 @@ audio_flag_t heater_ui_step(heater_ctrl_t *ctrl, t90b_state_t *ui, uint32_t now_
             }
         }
     }
+    /* A sudden jump across the limit during maintenance cuts output until
+     * the next sample. The PID sees the last credible temperature. */
+    ctrl->thermal_limit_dc = (int16_t)trip_dc;
+    const bool confirming_limit = ctrl->thermal_limit_pending;
+    ctrl->thermal_limit_pending = false;
+    if (ctrl->armed && ui->faults == FAULT_NONE && raw_tip_dc >= trip_dc) {
+        if (ctrl->pid_maintaining && !confirming_limit && prior_tip_dc < trip_dc &&
+            (int32_t)raw_tip_dc - prior_tip_dc >= THERMAL_LIMIT_JUMP_DC) {
+            ctrl->thermal_limit_pending = true;
+            ctrl->sensor_last_dc = prior_tip_dc;
+            ctrl->sensor_rejects = 0U;
+            ui->tip_temp_dc = prior_tip_dc;
+        } else {
+            ui->tip_temp_dc = raw_tip_dc;
+        }
+    } else if (confirming_limit && ctrl->sensor_rejects != 0U) {
+        ui->faults |= FAULT_SENSOR;
+    }
+    const int16_t trace_tip_dc = ctrl->thermal_limit_pending ? raw_tip_dc : ui->tip_temp_dc;
+#else
+    const int16_t trace_tip_dc = ui->tip_temp_dc;
 #endif
     if (ui->tip_temp_dc >= trip_dc && (ctrl->armed || start_requested)) {
         heat_error = HEAT_ERR_OVERTEMP;
@@ -465,7 +533,7 @@ audio_flag_t heater_ui_step(heater_ctrl_t *ctrl, t90b_state_t *ui, uint32_t now_
     }
     if (!(ctrl->trip_reason & FAULT_THERMAL) &&
         (heat_error != HEAT_ERR_NONE || (ctrl->armed && ui->faults == FAULT_NONE))) {
-        record_heat_trace(ui, now_ms, ctrl->duty_pct);
+        record_heat_trace(ui, now_ms, trace_tip_dc, ctrl->duty_pct);
     }
     if (heat_error != HEAT_ERR_NONE) {
         if (!(ctrl->trip_reason & FAULT_THERMAL)) {
@@ -480,7 +548,7 @@ audio_flag_t heater_ui_step(heater_ctrl_t *ctrl, t90b_state_t *ui, uint32_t now_
     }
     if (ctrl->trip_reason & FAULT_THERMAL) {
         if (ui->heat_after_pending && ui->faults == FAULT_NONE) {
-            record_heat_trace(ui, now_ms, ctrl->duty_pct);
+            record_heat_trace(ui, now_ms, ui->tip_temp_dc, ctrl->duty_pct);
             ui->heat_after_pending = false;
         }
         if (btn_b == BTN_SHORT && btn_a == BTN_NONE) {

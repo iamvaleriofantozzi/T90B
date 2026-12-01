@@ -22,6 +22,7 @@ LDFLAGS := -T linker/t90b.ld -nostdlib -Wl,--gc-sections -Wl,-Map=$(BUILD_DIR)/t
 
 SRCS := $(SRC_DIR)/startup.c \
         $(SRC_DIR)/board.c \
+        $(SRC_DIR)/heat_log.c \
         $(SRC_DIR)/ui.c \
         $(SRC_DIR)/heater.c \
         $(SRC_DIR)/main.c
@@ -66,7 +67,7 @@ heat-probe:
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(INC_DIR)/t90b.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(INC_DIR)/t90b.h $(INC_DIR)/heat_log.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -c $< -o $@
 
 $(TARGET_ELF): $(OBJS) linker/t90b.ld
@@ -91,6 +92,11 @@ test: $(BUILD_DIR)
 		-DT90B_HEAT_PROBE=1 -DT90B_HEAT_PRESETS=1 -DT90B_HEAT_TOGGLE_TEST=1 \
 		$(SRC_DIR)/ui.c $(SRC_DIR)/heater.c tests/test_preset_approach.c -o $(TEST_BIN)_presets
 	./$(TEST_BIN)_presets
+
+	$(HOST_CC) -Wall -Wextra -Werror -std=c11 -I$(INC_DIR) -DHOST_TEST -DT90B_HEAT_PRESETS=1 -DT90B_HEAT_TOGGLE_TEST=1 \
+		$(SRC_DIR)/heat_log.c tests/test_heat_log.c -o $(TEST_BIN)_heat_log
+	./$(TEST_BIN)_heat_log $(BUILD_DIR)/heat-log-test.bin $(BUILD_DIR)/heat-log-rotated.bin
+	python3 tests/test_heat_log_csv.py $(BUILD_DIR)/heat-log-test.bin $(BUILD_DIR)/heat-log-rotated.bin
 
 clean:
 	rm -rf $(BUILD_DIR)

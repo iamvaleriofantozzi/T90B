@@ -245,6 +245,8 @@ typedef struct {
     int32_t pid_target_dc;
     bool pid_maintaining;
     bool pid_recovery_pending;
+    bool thermal_limit_pending;
+    int16_t thermal_limit_dc;
     int16_t cooldown_low_dc; /* Lowest residual temperature since a hot start. */
 #endif
     bool checking_rise;

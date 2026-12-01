@@ -87,6 +87,28 @@ uv run --with unicorn==2.1.4 python3 firmware/sim/verify_differential.py
 uv run --with hidapi python3 firmware/tools/flash_atk.py --info
 ```
 
+### Export persistent heat diagnostics
+
+The heater-presets build saves each newly observed fault and each held thermal
+limit spike in a circular flash journal. A fault that clears on the next
+sample is still saved. The event includes up to eight seconds of history and
+the ADC counts and conversion stage at the trigger. Up to two seconds of
+follow-up samples are saved separately at the next opportunity with the heater
+off. Hold B during heating to mark a manual capture, then stop heating to
+commit it.
+
+On macOS, pass a read-only `FLASH.BIN` dump to the CSV decoder. For a dump
+mounted as `/Volumes/*/FLASH.BIN`, the path can be omitted if exactly one
+matches. Export before reflashing if the history matters.
+
+```sh
+python3 firmware/tools/read_heat_log.py /path/to/FLASH.BIN > heat-log.csv
+```
+
+In the CSV, blank ADC counts indicate unavailable conversions. The
+`adc_stage` column identifies the failed step. The `trigger_ms` column joins
+an event to its follow-up within the same power-on session.
+
 ### Buzzer and orientation diagnostics
 
 The custom preset firmware has five audio switches in **Settings → System**. **Audio All** mutes all cues and preserves the individual choices. **Boot Sound**, **Temp Sound**, **Key Sound**, and **Sleep Snd** control the four cues independently. All switches default to on. The current custom firmware keeps settings in RAM and restores defaults on reset.

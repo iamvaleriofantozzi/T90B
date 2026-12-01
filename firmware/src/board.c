@@ -1,4 +1,12 @@
 #include "t90b.h"
+#if T90B_HEAT_PRESETS
+#include "heat_log.h"
+static heat_log_adc_t heat_log_adc;
+
+heat_log_adc_t board_heat_log_adc(void) {
+    return heat_log_adc;
+}
+#endif
 
 #define T90B_MINIMAL_BOOT_TEST 0
 
@@ -1246,9 +1254,9 @@ void board_poll_inputs(btn_event_t *btn_a, btn_event_t *btn_b, uint32_t *faults,
     const bool b_down = (GPIO_REG(GPIOB_BASE, 0x10U) & PIN_BTN_B) == 0U;
     const uint32_t now = g_tick_ms;
     btn_event_t event_a = BTN_NONE, event_b = BTN_NONE;
-    uint16_t raw_vin;
-    uint16_t raw_ntc;
-    uint16_t raw_tip;
+    uint16_t raw_vin = UINT16_MAX;
+    uint16_t raw_ntc = UINT16_MAX;
+    uint16_t raw_tip = UINT16_MAX;
     uint32_t f = FAULT_NONE;
 
     /* Recognize overlap and consume both releases as one action. */
@@ -1321,6 +1329,13 @@ void board_poll_inputs(btn_event_t *btn_a, btn_event_t *btn_b, uint32_t *faults,
     const bool adc_ok = settled && adc_initialized && adc1_read_injected(2U, &raw_vin) &&
                         adc1_read_channel(3U, &raw_ntc) &&
                         adc1_read_injected(4U, &raw_tip);
+#if T90B_HEAT_PRESETS
+    const uint8_t adc_stage = adc_ok ? HEAT_ADC_OK :
+        !settled ? HEAT_ADC_SETTLE : !adc_initialized ? HEAT_ADC_INIT :
+        raw_vin == UINT16_MAX ? HEAT_ADC_VIN :
+        raw_ntc == UINT16_MAX ? HEAT_ADC_NTC : HEAT_ADC_TIP;
+    heat_log_adc = (heat_log_adc_t){raw_tip, raw_ntc, raw_vin, adc_stage};
+#endif
 #if !T90B_BUZZER_TEST
     audio_resume_after_adc();
 #endif

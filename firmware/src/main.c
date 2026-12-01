@@ -1,4 +1,7 @@
 #include "t90b.h"
+#if T90B_HEAT_PRESETS
+#include "heat_log.h"
+#endif
 
 #if T90B_FAULT_TEST
 _Static_assert(!T90B_HEATER_ENABLED, "Fault test requires heater disabled");
@@ -127,7 +130,16 @@ int main(void) {
         ui.vin_mv = vin_mv;
         ui.motion_detected = motion;
         const uint8_t previous_audio = ui.prefs.audio_flags;
+#if T90B_HEAT_PRESETS
+        const uint8_t prior_req = heater.duty_pct;
+        const bool was_heating = heater.armed;
+        const bool manual_capture = was_heating && btn_a == BTN_NONE && btn_b == BTN_LONG;
+#endif
         audio_flag_t sound = heater_ui_step(&heater, &ui, now_ms, btn_a, btn_b);
+#if T90B_HEAT_PRESETS
+        heat_log_poll(&ui, &heater, now_ms, tip_temp_dc, prior_req, was_heating,
+                      manual_capture, board_heat_log_adc());
+#endif
         const uint8_t audio = ui.prefs.audio_flags;
         if ((previous_audio & audio) != previous_audio) {
             board_audio_play(0);
