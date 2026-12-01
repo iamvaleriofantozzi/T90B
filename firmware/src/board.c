@@ -1629,6 +1629,7 @@ void board_render_fault_test(uint32_t faults, uint32_t trip_reason, bool armed) 
 #define COL_TRACK    0x2124U
 #define COL_WHITE    0xFFFFU
 #define COL_MUTED    0x8C71U
+#define COL_INACTIVE 0x630CU /* Tertiary gray for inactive dock icons (DESIGN.md). */
 #define COL_AMBER    0xFCE1U
 #define COL_AMBER_D  0x3941U
 #define COL_INDIGO   0x7BDFU
@@ -1650,32 +1651,38 @@ static uint16_t cat_dim(uint8_t cat) {
     return (cat < 4U) ? k_dim[cat] : COL_BLUE_D;
 }
 
+/* 12x12 1-bit category icon masks v2 (DESIGN.md contract; keep byte-identical
+ * to ICON_GRIDS in docs/ui-themes.html). Row bit (11 - x) is pixel column x.
+ * Hardware-confirmed rule: every feature is >= 2 px, no 1-px ink runs. */
+static const uint16_t k_cat_icon_grids[4][12] = {
+    /* Thermal: flame (hollow base raised, 2-px bottom wall) */
+    {0x00C0, 0x00C0, 0x0060, 0x0070, 0x00F0, 0x01F0,
+     0x01F8, 0x03FC, 0x079E, 0x079E, 0x03FC, 0x03FC},
+    /* Sleep: moon (4x2 horn caps, 3-4 px stroke) */
+    {0x00F0, 0x00F0, 0x03F0, 0x07C0, 0x0780, 0x0F00,
+     0x0F00, 0x0780, 0x07C0, 0x03F0, 0x00F0, 0x00F0},
+    /* Power: bolt (2-px cap/arm, 3x2 tip) */
+    {0x003E, 0x007E, 0x00F8, 0x01F0, 0x03E0, 0x03FC,
+     0x03FC, 0x07F8, 0x07F0, 0x07E0, 0x0780, 0x0380},
+    /* System: gear (6 rectangular teeth, 2-px ring, transparent hub) */
+    {0x00F0, 0x0CF3, 0x0FFF, 0x03FC, 0x030C, 0x030C,
+     0x030C, 0x030C, 0x03FC, 0x0FFF, 0x0CF3, 0x00F0}
+};
+
+/* Holes (flame base, gear hub, moon crescent) are transparent: '0' bits are
+ * skipped so the surface behind the icon shows through. */
 static void draw_cat_icon(uint8_t cat, int16_t cx, int16_t cy, uint16_t col) {
-    if (cat == 0U) {
-        /* Thermal: Flame */
-        lcd_fill_circle(cx, (int16_t)(cy + 1), 3, col);
-        lcd_fill_rect((uint16_t)(cx - 1), (uint16_t)(cy - 4), 3U, 4U, col);
-        lcd_put_px(cx, (int16_t)(cy - 5), col);
-        lcd_fill_circle(cx, (int16_t)(cy + 2), 1, COL_BLACK);
-    } else if (cat == 1U) {
-        /* Sleep: Crescent Moon */
-        lcd_fill_circle(cx, cy, 4, col);
-        lcd_fill_circle((int16_t)(cx + 2), (int16_t)(cy - 1), 3, COL_BLACK);
-    } else if (cat == 2U) {
-        /* Power: Bolt */
-        lcd_fill_rect((uint16_t)(cx - 1), (uint16_t)(cy - 4), 3U, 4U, col);
-        lcd_fill_rect((uint16_t)(cx - 2), cy, 5U, 1U, col);
-        lcd_fill_rect((uint16_t)(cx - 1), (uint16_t)(cy + 1), 3U, 3U, col);
-        lcd_put_px((int16_t)(cx + 1), (int16_t)(cy - 5), col);
-        lcd_put_px((int16_t)(cx - 1), (int16_t)(cy + 4), col);
-    } else {
-        /* System: Gear */
-        lcd_fill_circle(cx, cy, 3, col);
-        lcd_fill_circle(cx, cy, 1, COL_BLACK);
-        lcd_put_px(cx, (int16_t)(cy - 4), col);
-        lcd_put_px(cx, (int16_t)(cy + 4), col);
-        lcd_put_px((int16_t)(cx - 4), cy, col);
-        lcd_put_px((int16_t)(cx + 4), cy, col);
+    if (cat >= 4U) {
+        cat = 3U;
+    }
+    for (uint8_t row = 0U; row < 12U; row++) {
+        const uint16_t bits = k_cat_icon_grids[cat][row];
+        for (uint8_t px = 0U; px < 12U; px++) {
+            if (bits & (uint16_t)(1U << (11U - px))) {
+                lcd_put_px((int16_t)(cx - 6 + (int16_t)px),
+                           (int16_t)(cy - 6 + (int16_t)row), col);
+            }
+        }
     }
 }
 
@@ -1935,7 +1942,7 @@ static void render_menu_screen(const t90b_state_t *state, int16_t dock_w[4], int
                     lcd_draw_text_scaled((int16_t)(x + 25), (int16_t)(y + 18), vbuf, COL_MUTED, COL_CARD, 1U, true);
                 }
             } else {
-                draw_cat_icon(i, (int16_t)(x + w / 2), (int16_t)(y + h / 2), COL_MUTED);
+                draw_cat_icon(i, (int16_t)(x + w / 2), (int16_t)(y + h / 2), COL_INACTIVE);
             }
             x = (int16_t)(x + w + 3);
         }
@@ -2162,7 +2169,7 @@ void board_render_ui(const t90b_state_t *state) {
     }
 
 #if T90B_HEAT_PRESETS
-    const int16_t display_temp = (state->tip_temp_dc + 5) / 10;
+    const int16_t raw_display_temp = (state->tip_temp_dc + 5) / 10;
     static uint16_t last_meter_v, last_meter_a, last_meter_w;
     static bool last_meter_valid;
     const bool meter_changed = state->screen == UI_SCREEN_MAIN_HEAT &&
@@ -2176,12 +2183,65 @@ void board_render_ui(const t90b_state_t *state) {
     bool preset_changed = state->preset_c != last_preset || meter_changed;
     last_preset = state->preset_c;
 #elif T90B_HEAT_TOGGLE_TEST
-    const int16_t display_temp = state->tip_temp_dc;
+    const int16_t raw_display_temp = state->tip_temp_dc;
     const bool preset_changed = false;
 #else
-    const int16_t display_temp = state->tip_temp_dc / 10;
+    const int16_t raw_display_temp = state->tip_temp_dc / 10;
     const bool preset_changed = false;
 #endif
+
+    /* Adaptive display cadence: the larger the gap between the raw reading
+     * and the shown value, the faster the refresh. Big gaps (initial heating)
+     * update every UI tick; small drift updates calmly to avoid flicker. */
+    static int16_t shown_temp = INT16_MIN;
+    static uint32_t shown_temp_ms;
+    int16_t display_temp;
+    if (raw_display_temp != shown_temp) {
+        uint32_t interval;
+        if (shown_temp == INT16_MIN) {
+            interval = 0U; /* first reading: show immediately */
+        } else {
+            int16_t delta = (int16_t)(raw_display_temp - shown_temp);
+            if (delta < 0) {
+                delta = (int16_t)-delta;
+            }
+            if (delta >= T90B_TEMP_DELTA_FAST_C) {
+                interval = T90B_TEMP_DISPLAY_FAST_MS;
+            } else if (delta >= T90B_TEMP_DELTA_MID_C) {
+                interval = T90B_TEMP_DISPLAY_MID_MS;
+            } else {
+                interval = T90B_TEMP_DISPLAY_MS;
+            }
+        }
+        if ((board_millis() - shown_temp_ms) >= interval) {
+            shown_temp = raw_display_temp;
+            shown_temp_ms = board_millis();
+        }
+    }
+    display_temp = shown_temp;
+
+    /* While editing, repaint only when the edited value actually changes. */
+    bool edit_stable = true;
+    if (state->screen == UI_SCREEN_MENU && state->menu_editing) {
+        static char last_edit_vbuf[16];
+        char vbuf[16];
+        ui_format_item_value(state, state->menu_index, vbuf, (uint8_t)sizeof(vbuf));
+        for (uint8_t k = 0U; k < (uint8_t)sizeof(vbuf); k++) {
+            if (last_edit_vbuf[k] != vbuf[k]) {
+                edit_stable = false;
+                break;
+            }
+            if (vbuf[k] == '\0') {
+                break;
+            }
+        }
+        for (uint8_t k = 0U; k < (uint8_t)sizeof(last_edit_vbuf); k++) {
+            last_edit_vbuf[k] = vbuf[k];
+            if (vbuf[k] == '\0') {
+                break;
+            }
+        }
+    }
 
     if (!animating &&
         state->screen == last_screen &&
@@ -2200,7 +2260,7 @@ void board_render_ui(const t90b_state_t *state) {
         state->toast_ticks == last_toast &&
         g_rotate_180 == last_rot180 &&
         state->motion_detected == last_motion &&
-        !state->menu_editing) {
+        (!state->menu_editing || edit_stable)) {
         return;
     }
     last_screen = state->screen;

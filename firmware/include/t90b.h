@@ -49,6 +49,13 @@ uint16_t next_heat_preset(uint16_t current_c);
 
 #define T90B_BOOT_LOGO_MS      1250U
 #define T90B_SETPOINT_HOLD_MS  3000U
+#define T90B_MENU_TIMEOUT_MS   10000U
+/* Adaptive displayed-temp cadence: bigger step -> faster refresh. */
+#define T90B_TEMP_DISPLAY_MS      400U /* calm: |delta| <= 1 */
+#define T90B_TEMP_DISPLAY_MID_MS  150U /* medium: |delta| == 2 */
+#define T90B_TEMP_DISPLAY_FAST_MS 50U  /* max: |delta| >= 3 (heating) */
+#define T90B_TEMP_DELTA_MID_C     2
+#define T90B_TEMP_DELTA_FAST_C    3
 #define T90B_SLEEP_TIMEOUT_MS  180000U
 #define T90B_STDBY_TIMEOUT_MS  180000U
 
@@ -235,6 +242,9 @@ typedef struct {
 #if T90B_HEAT_TOGGLE_TEST
 #if T90B_HEAT_PRESETS
     int32_t pid_previous_request; /* Thousandths of a PWM percentage point. */
+    int32_t pid_target_dc;
+    bool pid_maintaining;
+    bool pid_recovery_pending;
     int16_t cooldown_low_dc; /* Lowest residual temperature since a hot start. */
 #endif
     bool checking_rise;

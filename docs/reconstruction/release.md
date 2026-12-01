@@ -25,7 +25,7 @@ uv run --with hidapi python3 firmware/tools/flash_atk.py --info
 
 ## Pinout e protocollo bootloader verificati
 
-- **Display LCD 40×160 (GC9106/GC9107, `SPI1`)**: `PB3` (`SPI1_SCK` AF1), `PB5` (`SPI1_MOSI` AF0), `PA10` (`CS`), `PD0` (`DC`), `PA6` (`BL` active-low).
+- **Display LCD 40×160 (GC9D01, `SPI1`)**: `PB3` (`SPI1_SCK` AF1), `PB5` (`SPI1_MOSI` AF0), `PA10` (`CS`), `PD0` (`DC`), `PA6` (`BL` active-low).
 - **Tasti**: il candidato usa `PA15` per A e `PB4` per B, entrambi active-low. Risposta sul dispositivo confermata dall’utente.
 - **ADC1**: `PA1..PA5` (`ADC_IN2..6`), con `ADC_IN5` (`PA4`) per `Vin`, `ADC_IN4` (`PA3`) per NTC, `ADC_IN6` (`PA5`) per punta.
 - **Heater PWM**: `PA7` (`TIM1_CH1` AF5), forzato a `TIM1_CCDAT1=0` e `TIM1_BKDT.MOE=0` con `T90B_HEATER_ENABLED=0`.

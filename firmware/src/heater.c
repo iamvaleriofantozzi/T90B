@@ -39,8 +39,12 @@
 #define RISE_CHECK_DUTY    60U
 #define PID_HOLD_BIAS      (4 * PID_SCALE)
 #if T90B_HEAT_PRESETS
-#define PID_APPROACH_SLEW_BAND_DC 200
-#define PID_APPROACH_INCREASE_PER_MS 250
+#define PID_MAINTAIN_ENTER_DC 150
+#define PID_MAINTAIN_FULL_DC 50
+#define PID_RECOVERY_DC 200
+#define PID_MAINTAIN_INCREASE_PER_MS 15
+#define PID_MAINTAIN_KP 1500
+#define PID_MAINTAIN_PCT_PER_C 3
 #define PID_COAST_PCT_PER_C 8
 #define PID_COAST_GUARD_DC 15 /* Degrees left where the forecast forces a coast. */
 #endif
@@ -53,9 +57,6 @@
 
 static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
                            int16_t actual_dc, int32_t hold_bias, uint32_t now_ms) {
-#if T90B_HEAT_PRESETS
-    const bool pid_first_sample = !ctrl->pid_started;
-#endif
     int32_t proportional = error_dc * (PID_KP / 10);
     if (error_dc > PID_FINE_BAND_DC) {
         proportional += (error_dc - PID_FINE_BAND_DC) * (PID_BOOST_KP / 10);
@@ -69,6 +70,9 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
         ctrl->pid_rise_rate_dc = 0;
 #if T90B_HEAT_PRESETS
         ctrl->pid_previous_request = 0;
+        ctrl->pid_target_dc = (int32_t)actual_dc + error_dc;
+        ctrl->pid_maintaining = false;
+        ctrl->pid_recovery_pending = false;
 #endif
     }
     const uint32_t elapsed_ms = now_ms - ctrl->pid_sample_ms;
@@ -135,7 +139,26 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
     int32_t damping = ctrl->pid_derivative;
 #if T90B_HEAT_PRESETS
     bool guard_coast = false;
-    if (error_dc > PID_APPROACH_SLEW_BAND_DC) {
+    const int32_t target_dc = (int32_t)actual_dc + error_dc;
+    if (target_dc != ctrl->pid_target_dc) {
+        ctrl->pid_target_dc = target_dc;
+        ctrl->pid_maintaining = false;
+        ctrl->pid_recovery_pending = false;
+        ctrl->pid_integral = 0;
+    }
+    if (error_dc <= PID_MAINTAIN_ENTER_DC) {
+        ctrl->pid_maintaining = true;
+    }
+    if (new_sample) {
+        const bool sample_accepted = ctrl->sensor_rejects == 0U ||
+                                     ctrl->sensor_rejects == SENSOR_FILTER_RESET;
+        const bool below_recovery = sample_accepted && error_dc >= PID_RECOVERY_DC;
+        if (below_recovery && ctrl->pid_recovery_pending) {
+            ctrl->pid_maintaining = false;
+        }
+        ctrl->pid_recovery_pending = ctrl->pid_maintaining && below_recovery;
+    }
+    if (!ctrl->pid_maintaining) {
         if (error_dc - projected_rise <= PID_COAST_GUARD_DC) {
             /* Fast arrival still far from the preset: the forecast crosses
              * the guard zone. Cut, coast on stored heat, and resume at hold
@@ -145,14 +168,24 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
             guard_coast = true;
         } /* else: the taper ceiling above still applies. */
     } else {
-        /* Linear regulation across the preset, from 20 C below to 20 C above:
-         * hold estimate plus a small slope on the error, with rate feedback
-         * that only damps rises. Hard cut/reheat cycles resonate with the
-         * sensor delay and the element heat store into growing swings, and
-         * arresting every fall through the preset reloads the gap into the
-         * next overshoot. Falls are allowed to undershoot and settle back. */
-        int32_t coast_limit = hold_bias +
-            error_dc * PID_COAST_PCT_PER_C * (PID_SCALE / 10) -
+        /* Blend toward the fine gains between 15 and 5 C below target.
+         * The fine PID acts on both signs of error. Above target the output
+         * ceiling sheds power faster, since the heater can only add heat. */
+        const int32_t blend_width = PID_MAINTAIN_ENTER_DC - PID_MAINTAIN_FULL_DC;
+        int32_t approach_weight = error_dc - PID_MAINTAIN_FULL_DC;
+        if (approach_weight < 0) {
+            approach_weight = 0;
+        } else if (approach_weight > blend_width) {
+            approach_weight = blend_width;
+        }
+        const int32_t fine_proportional = error_dc * (PID_MAINTAIN_KP / 10);
+        proportional = fine_proportional +
+            (proportional - fine_proportional) * approach_weight / blend_width;
+        const int32_t coast_slope = PID_COAST_PCT_PER_C * (PID_SCALE / 10);
+        const int32_t fine_slope = PID_MAINTAIN_PCT_PER_C * (PID_SCALE / 10);
+        const int32_t slope = error_dc < 0 ? coast_slope :
+            fine_slope + (coast_slope - fine_slope) * approach_weight / blend_width;
+        int32_t coast_limit = hold_bias + error_dc * slope -
             (rate_dc > 0 ? rate_dc * PID_BRAKE_PER_DC_RATE : 0);
         if (coast_limit < 0) {
             coast_limit = 0;
@@ -163,8 +196,8 @@ static int32_t pid_request(heater_ctrl_t *ctrl, int32_t error_dc,
         /* Falling samples may release damping but cannot add a boost. */
         damping = -rise;
         const int32_t ramp_limit = ctrl->pid_previous_request +
-            ((new_sample && !pid_first_sample)
-                 ? (int32_t)elapsed_ms * PID_APPROACH_INCREASE_PER_MS
+            (new_sample
+                 ? (int32_t)elapsed_ms * PID_MAINTAIN_INCREASE_PER_MS
                  : 0);
         if (ceiling > ramp_limit) {
             ceiling = ramp_limit;

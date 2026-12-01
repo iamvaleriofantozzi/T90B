@@ -19,7 +19,7 @@ An open-source, clean-room firmware reconstruction and reverse-engineering proje
 ### 1. 🔍 Reverse Engineering & Hardware Mapping
 - Analyzed the stock application binary (`0x08005000` load base) using **Ghidra**, mapping **415 functions** and **17,824 instructions** ([`analysis/functions.tsv`](analysis/functions.tsv), [`docs/reconstruction/`](docs/reconstruction/)).
 - Identified the **NSING N32L403** (ARM Cortex-M4) MMIO peripherals, pinout, and runtime behavior via Unicorn emulation traces ([`analysis/tools/`](analysis/tools/)):
-  - **Display:** 40×160 RGB565 SPI LCD (`GC9106`/`GC9107` on `SPI1` — `PB3` SCK, `PB5` MOSI, `PA10` CS, `PD0` DC, `PA6` BL)
+  - **Display:** 40×160 RGB565 SPI LCD (`GC9D01` on `SPI1` — `PB3` SCK, `PB5` MOSI, `PA10` CS, `PD0` DC, `PA6` BL)
   - **Buttons:** `PA15` (Button A) & `PB4` (Button B), active-low
   - **ADC1 (Injected):** `Vin` voltage (`CH2`), Tip temperature (`CH4` / `CH3` depending on channel map), NTC cold-junction sensing
   - **Heater PWM:** `PA0` (AF2, timer at `0x40000000`)

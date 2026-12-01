@@ -110,6 +110,38 @@ static void test_menu_and_settings_persistence(void) {
     assert(s.screen == UI_SCREEN_STANDBY);
 }
 
+static void test_menu_timeout(void) {
+    t90b_state_t s;
+    t90b_prefs_t p;
+    prefs_load_defaults(&p);
+    ui_init(&s, T90B_PREFS_MAGIC_OK, &p);
+    ui_step(&s, 1300U, BTN_NONE, BTN_NONE);
+    ui_step(&s, 1350U, BTN_SHORT, BTN_SHORT);
+    assert(s.screen == UI_SCREEN_MENU);
+
+    /* Open Thermal list and start editing Temp Step (item 0). */
+    ui_step(&s, 1400U, BTN_NONE, BTN_LONG);
+    assert(!s.menu_in_dock);
+    ui_step(&s, 1450U, BTN_NONE, BTN_LONG);
+    assert(s.menu_editing);
+    ui_step(&s, 1500U, BTN_NONE, BTN_SHORT);
+    assert(s.edit_prefs.temp_step_c == 6U);
+
+    /* Idle past the menu timeout: pending edit is discarded. */
+    ui_step(&s, 1500U + T90B_MENU_TIMEOUT_MS, BTN_NONE, BTN_NONE);
+    assert(s.screen == UI_SCREEN_STANDBY);
+    assert(!s.menu_editing);
+    assert(s.prefs.temp_step_c == 5U);
+    assert(s.toast_ticks > 0U && strcmp(s.toast_msg, "TIMEOUT") == 0);
+
+    /* Activity keeps the menu open. */
+    ui_step(&s, 20000U, BTN_SHORT, BTN_SHORT);
+    assert(s.screen == UI_SCREEN_MENU);
+    ui_step(&s, 20050U, BTN_SHORT, BTN_NONE);
+    ui_step(&s, 20050U + T90B_MENU_TIMEOUT_MS - 50U, BTN_NONE, BTN_NONE);
+    assert(s.screen == UI_SCREEN_MENU);
+}
+
 static void test_setpoint_sleep_wake_and_faults(void) {
     t90b_state_t s;
     t90b_prefs_t p;
@@ -235,6 +267,7 @@ static void test_normal_heater_command(void) {
 int main(void) {
     test_boot_and_factory_gate();
     test_menu_and_settings_persistence();
+    test_menu_timeout();
     test_setpoint_sleep_wake_and_faults();
     test_heater_safe_state();
     test_heater_sample_freshness();

@@ -555,6 +555,14 @@ void ui_step(t90b_state_t *state, uint32_t now_ms, btn_event_t btn_a, btn_event_
         break;
 
     case UI_SCREEN_MENU:
+        /* Inactivity timeout: discard any pending edit and return to Standby. */
+        if ((now_ms - state->last_activity_ms) >= T90B_MENU_TIMEOUT_MS) {
+            state->menu_editing = false;
+            state->edit_prefs = state->prefs;
+            ui_show_toast(state, "TIMEOUT");
+            ui_enter(state, UI_SCREEN_STANDBY, now_ms);
+            break;
+        }
         if (btn_a == BTN_SHORT && btn_b == BTN_SHORT) {
             state->menu_editing = false;
             ui_enter(state, UI_SCREEN_STANDBY, now_ms);
